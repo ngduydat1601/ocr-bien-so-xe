@@ -188,15 +188,3 @@ def luu_nhieu_ket_qua_bien_so(
             if con_tro.lastrowid is not None:
                 ds_id.append(int(con_tro.lastrowid))
     return ds_id
-
-
-def cap_nhat_doi_soat(record_id: int, is_correct: bool) -> bool:
-    """Cập nhật kết quả đối soát đúng/sai (`is_correct`) cho một bản ghi đã lưu."""
-    if not isinstance(is_correct, bool):
-        raise TypeError("is_correct phải là bool (True hoặc False).")
-    with closing(_ket_noi_csdl()) as ket_noi, ket_noi:
-        con_tro = ket_noi.execute(
-            "UPDATE lich_su_bien_so SET is_correct = ? WHERE id = ?",
-            (is_correct, record_id),
-        )
-        return con_tro.rowcount > 0
