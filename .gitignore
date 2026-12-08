@@ -7,6 +7,7 @@ __pycache__/
 
 # Dữ liệu huấn luyện, thư mục test cục bộ, video mẫu & file tạm
 du_lieu/
+dữ liệu kiểm tra/
 LP_detection/
 video test/
 ảnh test/
@@ -19,6 +20,17 @@ video test/
 *.sqlite3
 chay_ung_dung.bat
 
+# Bỏ qua các script chuẩn bị dữ liệu, huấn luyện & benchmark (chỉ đẩy code chạy ứng dụng)
+chuan_bi_du_lieu_detect.py
+chuan_bi_du_lieu_ocr.py
+huan_luyen_detect_bien_so.py
+huan_luyen_mau_bien.py
+kiem_tra_mau_3_thu_muc.py
+lam_sach_du_lieu.py
+so_sanh_cnn_mau_bien.py
+huan_luyen_litealpr/HuanLuyen_Detect_BienSo_Colab.ipynb
+huan_luyen_litealpr/HuanLuyen_OCR_FastPlate_Colab_Kaggle.ipynb
+
 # Bỏ qua các file model phụ / trung gian chỉ dùng thử nghiệm (giữ lại đúng các model cần thiết để chạy)
 mo_hinh/yolo_ky_tu_hf.pt
 mo_hinh/yolo_ky_tu_lukasik.pt
@@ -27,6 +39,7 @@ mo_hinh/litealpr_svtr26.onnx
 mo_hinh/litealpr_yolov8n_eff_416.onnx
 mo_hinh/svtr26_goc.onnx
 mo_hinh/svtr26_oto.onnx
+mo_hinh/ocr_plate_finetuned.onnx
 mo_hinh/yolo_detect_hon_hop.pt
 
 # File cấu hình IDE / hệ điều hành

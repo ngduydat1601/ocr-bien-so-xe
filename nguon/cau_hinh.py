@@ -10,9 +10,9 @@ THU_MUC_MO_HINH = THU_MUC_GOC / "mo_hinh"
 # Đường dẫn mô hình phát hiện & các mô hình OCR trên GPU
 MO_HINH_PHUONG_TIEN = THU_MUC_MO_HINH / "yolo26n.pt"
 MO_HINH_DETECT = THU_MUC_MO_HINH / "litealpr_yolov8n_eff.pt"
-MO_HINH_OCR = THU_MUC_MO_HINH / "svtr26_hon_hop.onnx"
-MO_HINH_OCR_GOC = THU_MUC_MO_HINH / "svtr26_goc.onnx"
-PHIEN_BAN_MO_HINH = "litealpr_yolov8n_eff.pt + svtr26_hon_hop.onnx"
+MO_HINH_OCR = THU_MUC_MO_HINH / "ocr_plate_finetuned_v2.onnx"
+MO_HINH_MAU_BIEN = THU_MUC_MO_HINH / "phan_loai_mau_bien.npz"
+PHIEN_BAN_MO_HINH = "litealpr_yolov8n_eff.pt + ocr_plate_finetuned_v2.onnx"
 
 # Nhãn lớp phương tiện chuẩn COCO cho theo dõi Video HUD (ByteTrack)
 LOP_PHUONG_TIEN_COCO = {
@@ -22,7 +22,15 @@ LOP_PHUONG_TIEN_COCO = {
     3: "Xe máy",
 }
 
+NHAN_HIEN_THI_DETECT = {
+    "litealpr_yolov8n_eff.pt": "LiteALPR YOLOv8n-Eff (litealpr_yolov8n_eff.pt)",
+    "litealpr_yolov8n_finetuned.pt": "LiteALPR YOLOv8n Fine-tuned VN (litealpr_yolov8n_finetuned.pt)",
+    "yolo_detect_hon_hop.pt": "YOLO Fine-tuned Ô tô + Xe máy (yolo_detect_hon_hop.pt)",
+}
+
 NHAN_HIEN_THI_OCR = {
+    "ocr_plate_finetuned_v2.onnx": "FastPlateOCR Fine-tuned v2 (ocr_plate_finetuned_v2.onnx)",
+    "ocr_plate_finetuned.onnx": "FastPlateOCR Fine-tuned (ocr_plate_finetuned.onnx)",
     "svtr26_hon_hop.onnx": "SVTR26 Ô tô + Xe máy (svtr26_hon_hop.onnx)",
     "svtr26_oto.onnx": "SVTR26 Fine-tuned Ô tô (svtr26_oto.onnx)",
     "best.onnx": "SVTR26 Fine-tuned Xe máy (best.onnx)",
@@ -31,6 +39,10 @@ NHAN_HIEN_THI_OCR = {
 # Từ điển chính chủ của SVTR26-Tiny (index 0 là CTC blank)
 TU_DIEN_LITEALPR = ["<blank>"] + list("0123456789ABCDĐEFGHIJKLMNOPQRSTUVWXYZ")
 KICH_THUOC_SVTR_THEO_TY_LE = [[64, 64], [96, 48], [112, 40], [128, 32]]
+
+# Từ điển và kích thước đầu vào của FastPlateOCR (64x128 RGB uint8, 10 slot)
+TU_DIEN_FAST_PLATE = "0123456789ABCDEFGHIJKLMNOPQRSTUVXYZ-_"
+KICH_THUOC_FAST_PLATE = (128, 64)
 
 # Bảng ánh xạ sửa lỗi nhầm ký tự theo ngữ cảnh vị trí biển số Việt Nam
 SANG_SO = {
@@ -47,7 +59,5 @@ SERI_KHONG_HOP_LE = {"I", "O", "Q", "W"}
 SUA_VI_TRI_3 = {"I": "1", "O": "0", "Q": "0"}
 
 # Tham số xử lý mặc định
-TY_LE_PADDING_CROP = 0.05
+TY_LE_PADDING_CROP = 0.08
 NGUONG_HOP_LE_FORMAT = 0.60
-VUNG_PIP_X_MIN = 0.72
-VUNG_PIP_Y_MIN = 0.62
