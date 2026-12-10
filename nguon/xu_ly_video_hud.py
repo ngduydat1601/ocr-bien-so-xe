@@ -36,6 +36,7 @@ from nguon.tien_xu_ly import (
     la_anh_don_sac,
     nhan_dien_mau_bien_so,
 )
+from nguon.trang_thai_anh_sang import DEM_IR, BoNhanBietAnhSang
 
 # Bảng màu chuẩn theo phong cách HUD Vàng - Đen thời gian thực
 MAU_VANG_BGR = (25, 208, 255)
@@ -226,6 +227,7 @@ class BoTheoDoiVideoHUD:
         self.quy_dao: dict[int, deque[tuple[int, int]]] = {}
         self.ho_so_xe: dict[int, dict] = {}
         self.buoc_hien_tai = 0
+        self.anh_sang = BoNhanBietAnhSang()  # chỉ ghi nhận trạng thái ánh sáng, chưa nối vào nhánh nhận diện nào
         self._dat_lai_dung_hinh()
         self._dat_lai_tach_ho_so()
 
@@ -323,6 +325,7 @@ class BoTheoDoiVideoHUD:
         self.quy_dao.clear()
         self.ho_so_xe.clear()
         self.buoc_hien_tai = 0
+        self.anh_sang.dat_lai()
         self._dat_lai_dung_hinh()
         self._dat_lai_tach_ho_so()
         if mo_hinh_xe is not None and getattr(mo_hinh_xe, "predictor", None) is not None:
@@ -407,7 +410,8 @@ class BoTheoDoiVideoHUD:
         dung_fp16 = thiet_bi != "cpu"
 
         # 0. Video đứng hình: bỏ qua AI trên frame lặp, giữ nguyên HUD; khi hình nhảy cóc lại thì xóa track cũ
-        if self._kiem_tra_dung_hinh(khung_goc_bgr, mo_hinh_xe, giay_moi_buoc or (2.0 / 15.0)):
+        giay_buoc = giay_moi_buoc or (2.0 / 15.0)
+        if self._kiem_tra_dung_hinh(khung_goc_bgr, mo_hinh_xe, giay_buoc):
             self.so_buoc_bo_qua_dung_hinh += 1
             ds_xe_cu = [x for x in self._ds_xe_frame_cuoi if x["id"] in self.ho_so_xe]
             return {
@@ -418,7 +422,11 @@ class BoTheoDoiVideoHUD:
                 "so_xe_khung_hinh": len(ds_xe_cu),
                 "tong_xe_da_chot_bien": sum(1 for v in self.ho_so_xe.values() if v["bien_chot"]),
                 "dung_hinh": True,
+                "trang_thai_anh_sang": self.anh_sang.trang_thai,
             }
+
+        # Trạng thái ánh sáng (chỉ ghi nhận): dùng lại ảnh xám 160x80 vừa tạo ở bước phát hiện đứng hình
+        trang_thai_anh_sang = self.anh_sang.cap_nhat(self._chu_ky_truoc, khung_hien, giay_buoc)
 
         # 1. Phát hiện & theo dõi phương tiện trên khung 1280px (tự hạ ngưỡng nhẹ nếu nguồn 144p..360p mờ)
         conf_xe_thuc = min(float(nguong_conf_xe), 0.22) if h_goc <= 360 else float(nguong_conf_xe)
@@ -778,6 +786,7 @@ class BoTheoDoiVideoHUD:
             "so_xe_khung_hinh": len(ds_xe_frame),
             "tong_xe_da_chot_bien": so_xe_co_bien,
             "dung_hinh": False,
+            "trang_thai_anh_sang": trang_thai_anh_sang,
         }
 
     def lay_danh_sach_chot_duy_nhat(self) -> list[dict]:
@@ -1013,6 +1022,14 @@ class BoTheoDoiVideoHUD:
             y_hop = max(2, y1 - th - 10)
             ve.rectangle([x_hop, y_hop, x_hop + tw + 12, y_hop + th + 8], fill=MAU_VANG_RGB)
             ve.text((x_hop + 6, y_hop + 3), chuoi, font=FONT_NHAN_XE, fill=(10, 10, 10))
+
+        # Cảnh báo đêm hồng ngoại: bộ tìm xe không thấy thân xe trên ảnh hồng ngoại nên HUD không tìm được biển
+        if self.anh_sang.trang_thai == DEM_IR:
+            chuoi_ir = "ĐÊM HỒNG NGOẠI: dùng chế độ quét lô, không bật Video góc rộng"
+            hop_ir = ve.textbbox((0, 0), chuoi_ir, font=FONT_NHAN_XE)
+            tw_ir, th_ir = hop_ir[2] - hop_ir[0], hop_ir[3] - hop_ir[1]
+            ve.rectangle([8, 8, 8 + tw_ir + 16, 8 + th_ir + 12], fill=(200, 30, 30))
+            ve.text((16, 13), chuoi_ir, font=FONT_NHAN_XE, fill=(255, 255, 255))
 
         # Tiêu đề bảng HUD bên phải
         ve.text((x_hud_trai + 12, y_hud_tren + 8), "BẢNG PHÂN TÍCH PHƯƠNG TIỆN", font=FONT_TIEU_DE_HUD, fill=(245, 245, 245))

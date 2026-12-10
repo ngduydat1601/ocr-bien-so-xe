@@ -80,3 +80,16 @@ GIAY_CUA_SO_SAU_DUNG = 1.0        # cửa sổ tự đóng sau số giây này (
 GIAY_QUET_LAI_SAU_DUNG = 1.0
 # Tách hồ sơ khi 1 ID ByteTrack chuyển sang xe khác (dùng chung GOP_VET_LECH_KHAC_XE, GOP_VET_CONF_TACH)
 SO_BUOC_CHO_TACH_HO_SO = 6        # chuỗi lạ phải được đọc lại trong vòng số bước này mới tách
+
+# Bộ nhận biết trạng thái ánh sáng (nguon/trang_thai_anh_sang.py): hiện chỉ ghi nhận, chưa nối vào nhánh nhận diện nào
+# TẠM, chờ video trạm ban đêm: ngưỡng đêm có màu chọn từ video trạm ban ngày (14h nắng) và camera hành trình ban đêm.
+# Đo 10/12/2026 (trung vị trượt 10 s): ngày thấp nhất 57.5 (p1 63.5, đã bỏ frame đứng hình); đêm camera hành trình p95 57, cao nhất 68.5.
+# Hai nhóm chồng lấn; thời gian giữ 60 s làm mọi video ngày luôn ở ban ngày và mọi video đêm ở đêm có màu với ngưỡng 50-62.
+ANH_SANG_NGUONG_DEM_MAU = 58.0           # trung vị độ sáng vùng giữa (ảnh xám 160x80, trung vị trượt) dưới mức này => đêm có màu
+ANH_SANG_GIAY_CUA_SO_TRUNG_VI = 10.0     # lấy trung vị độ sáng trong số giây gần nhất (che đi xe tối màu che khung, đèn pha)
+ANH_SANG_GIAY_KHOI_DAU = 5.0             # trong số giây đầu, trạng thái theo sát quan sát (video ngắn / stream mở lúc đêm)
+ANH_SANG_GIAY_GIU_DOI_SANG_TOI = 60.0    # sau khởi đầu, đổi ngày <-> đêm có màu phải giữ đủ số giây này
+ANH_SANG_GIAY_GIU_DOI_HONG_NGOAI = 2.0   # vào / ra đêm hồng ngoại (camera tự chuyển, kéo dài nhiều phút) chỉ cần giữ ngắn
+ANH_SANG_GIAY_LAY_MAU = 0.5              # đo độ sáng / khung trống mỗi số giây này (giữa hai lần đo dùng lại quan sát cũ)
+ANH_SANG_GIAY_KIEM_TRA_DON_SAC = 1.0    # kiểm tra ảnh đơn sắc (la_anh_don_sac) mỗi số giây này (giữ 2 s => ít nhất 2 lần kiểm tra)
+ANH_SANG_DO_LECH_KHUNG_TRONG = 2.0       # ảnh xám 160x80 có độ lệch chuẩn dưới mức này => khung trống (đen / xám đều), bỏ qua
