@@ -42,6 +42,7 @@ from nguon.mo_hinh_ai import la_model_fast_plate, nap_mo_hinh_yolo, nap_svtr26_o
 from nguon.tien_xu_ly import doc_anh_tu_bytes, doc_anh_unicode, trich_nhan_tu_ten_file
 from nguon.xu_ly_khung_hinh import ve_hop_bien_len_anh, xu_ly_danh_sach_anh_nhanh
 from nguon.xu_ly_video_hud import BoQuetVideoBatchTrucTiep, BoTheoDoiVideoHUD, doc_lo_video_da_luong
+from nguon.xu_ly_video_ngam_hud import BoQuetVideoNgamHUD  # THỬ NGHIỆM: bỏ dòng này + nhánh 🧪 nếu không dùng
 from nguon.xuat_bao_cao import (
     _dinh_dang_thoi_gian,
     doc_bang_dap_an,
@@ -671,10 +672,12 @@ else:
         (
             "🚀 Xử lý ngầm tốc độ tối đa (Không hiển thị hình — Chuyên chạy dữ liệu Test 10p & 30p)",
             "🖥️ Hiển thị trực quan Bảng HUD thời gian thực (Demo thuyết trình)",
+            "🧪 Thử nghiệm: Chạy ngầm bằng pipeline HUD (Tìm xe + ByteTrack, không vẽ hình)",
         ),
         horizontal=True,
     )
     la_xu_ly_ngam = che_do_chay_vid.startswith("🚀")
+    la_thu_ngam_hud = che_do_chay_vid.startswith("🧪")
 
     cv_opt1, cv_opt2 = st.columns([1.1, 1.7])
     with cv_opt1:
@@ -686,6 +689,9 @@ else:
                 "🔍 Video góc rộng xe ở rất xa (giữ bước cắt phương tiện YOLO26n + ByteTrack chạy ngầm)",
                 value=False,
             )
+            quet_nhanh_vid = False
+        elif la_thu_ngam_hud:
+            giu_cat_xe_goc_rong = False
             quet_nhanh_vid = False
         else:
             giu_cat_xe_goc_rong = False
@@ -704,6 +710,12 @@ else:
             st.caption(
                 "🔍 **Luồng Góc Rộng 2 Tầng Ngầm:** Giữ cắt vùng xe `YOLO26n + ByteTrack` để soi xe nhỏ ở xa, tắt 100% dựng hình giao diện."
             )
+    elif la_thu_ngam_hud:
+        st.caption(
+            "🧪 **Thử nghiệm — Ngầm pipeline HUD:** Đúng các bước của Video HUD (tìm xe `YOLO26n + ByteTrack`, tìm biển trong từng xe, "
+            "nhận biết đứng hình và ánh sáng), không vẽ hình. Video được đọc trước theo lô 16 frame ở luồng riêng; "
+            "AI vẫn chạy lần lượt từng frame vì ByteTrack cần thứ tự. Kết quả phải giống chế độ HUD."
+        )
 
     if duong_dan_video_chay is not None:
         ts_xem_truoc = _doc_thong_so_video(duong_dan_video_chay)
@@ -722,6 +734,8 @@ else:
     nhan_nut_chay = (
         f"🚀 Chạy ngầm `{ten_file_video_hien}`"
         if la_xu_ly_ngam
+        else f"🧪 Chạy ngầm pipeline HUD `{ten_file_video_hien}`"
+        if la_thu_ngam_hud
         else "▶️ Bắt đầu nhận diện HUD"
     )
     b1, b2, _ = st.columns([1.6, 1, 3.4])
@@ -743,8 +757,111 @@ else:
         cap = cv2.VideoCapture(duong_mo_cap)
         tong_frame_vid = ts_vid["so_frame"]
 
+        # ----------------- NHÁNH THỬ NGHIỆM: CHẠY NGẦM BẰNG PIPELINE HUD (KHÔNG VẼ) -----------------
+        if la_thu_ngam_hud:
+            if not MO_HINH_PHUONG_TIEN.exists():
+                cap.release()
+                st.error(f"Thiếu model phát hiện phương tiện: `{MO_HINH_PHUONG_TIEN}`")
+                st.stop()
+            if not ds_ma_lop_xe:
+                cap.release()
+                st.warning("Hãy chọn ít nhất 1 loại phương tiện ở thanh bên trái.")
+                st.stop()
+
+            mo_hinh_xe = tai_yolo_phuong_tien_cache(str(MO_HINH_PHUONG_TIEN), thiet_bi)
+            bo_ngam_hud = BoQuetVideoNgamHUD(
+                mo_hinh_xe,
+                giay_moi_buoc=buoc_frame / max(1.0, float(ts_vid["fps"] or 0.0)),
+                ds_ma_lop_xe=ds_ma_lop_xe,
+                nguong_conf_xe=nguong_conf_xe,
+            )
+            bo_ngam_hud.dat_lai()
+            co_lo_vid = 16
+            mo_ta_che_do = "Thử: ngầm pipeline HUD (đọc lô 16)"
+
+            t1, t2, t3, t4 = st.columns(4)
+            the_xe, the_bien, the_luong, the_chot = t1.empty(), t2.empty(), t3.empty(), t4.empty()
+            thanh_vid = st.progress(0.0, text="Đang khởi chạy pipeline HUD ngầm (không vẽ hình)...")
+
+            def _thong_ke_ngam_hud(so_frame_doc: int, giay_chay: float) -> dict:
+                return {
+                    "ten_video": ten_file_video_hien,
+                    "cao_p": ts_vid["cao"],
+                    "nhan_res": ts_vid["nhan_res"],
+                    "thoi_luong_vid_s": ts_vid["thoi_luong_s"],
+                    "frame_da_doc": so_frame_doc,
+                    "tong_frame_vid": tong_frame_vid,
+                    "so_buoc_ai": bo_ngam_hud.buoc_hien_tai,
+                    "buoc_frame": buoc_frame,
+                    "tong_thuc_s": giay_chay,
+                    "tb_ai_ms": tong_ai_vid_ms / max(1, bo_ngam_hud.buoc_hien_tai),
+                    "che_do_mo_ta": mo_ta_che_do,
+                }
+
+            chi_so = 0
+            so_lo_da_chay = 0
+            so_buoc_dung_hinh = 0
+            tong_ai_vid_ms = 0.0
+            co_dung_luong = threading.Event()
+            t_bat_dau_vid = time.perf_counter()
+
+            for chi_so_moi, lo_khung in doc_lo_video_da_luong(cap, buoc_frame=buoc_frame, co_lo=co_lo_vid, su_kien_dung=co_dung_luong):
+                if not st.session_state.vid_dang_chay:
+                    co_dung_luong.set()
+                    break
+                chi_so = chi_so_moi
+                kq_lo = bo_ngam_hud.xu_ly_lo_khung_video(
+                    lo_khung,
+                    mo_hinh_bien=mo_hinh_yolo,
+                    bo_svtr_onnx=bo_svtr_onnx,
+                    thiet_bi=thiet_bi,
+                    nguong_conf_bien=nguong_conf,
+                    bat_chuan_hoa=bat_chuan_hoa,
+                    model_version=PHIEN_BAN_MO_HINH,
+                )
+                so_lo_da_chay += 1
+                so_buoc_dung_hinh += kq_lo["so_buoc_dung_hinh"]
+                tong_ai_vid_ms += kq_lo["tong_ms"]
+
+                if so_lo_da_chay == 1 or so_lo_da_chay % 2 == 0:
+                    da_chay_s = time.perf_counter() - t_bat_dau_vid
+                    fps_luong_thuc = chi_so / max(1e-6, da_chay_s)
+                    tb_buoc = tong_ai_vid_ms / max(1, bo_ngam_hud.buoc_hien_tai)
+                    so_buoc_lo = max(1, kq_lo["so_buoc"])
+                    the_xe.metric(
+                        "🚗 Tìm xe + ByteTrack",
+                        f"{kq_lo['xe_ms'] / so_buoc_lo:.1f} ms/bước",
+                        f"{kq_lo['so_xe_trong_lo'] / so_buoc_lo:.1f} xe/khung",
+                    )
+                    the_bien.metric("🔤 Tìm biển + SVTR26", f"{kq_lo['bien_ms'] / so_buoc_lo:.1f} ms/bước")
+                    the_luong.metric(
+                        "🚀 Tốc độ quét video",
+                        f"{fps_luong_thuc:.1f} frame/s",
+                        f"AI TB: {tb_buoc:.1f} ms/bước | Ánh sáng: {kq_lo['trang_thai_anh_sang']}",
+                    )
+                    the_chot.metric("🎯 Đã chốt biển số", f"{kq_lo['tong_xe_da_chot_bien']} xe", f"{so_buoc_dung_hinh} bước đứng hình")
+                    if tong_frame_vid > 0:
+                        con_lai_s = max(0.0, (tong_frame_vid - chi_so) / max(1e-6, fps_luong_thuc))
+                        thanh_vid.progress(
+                            min(1.0, chi_so / tong_frame_vid),
+                            text=f"Đang quét ngầm (pipeline HUD): {chi_so:,}/{tong_frame_vid:,} frame ({chi_so * 100.0 / tong_frame_vid:.1f}%) | {fps_luong_thuc:.1f} frame/s | Ước còn: {con_lai_s:.0f}s",
+                        )
+                    st.session_state["ds_xe_video_cho_luu"] = bo_ngam_hud.lay_danh_sach_chot_duy_nhat()
+                    st.session_state["ds_xe_video_loi"] = bo_ngam_hud.lay_danh_sach_xe_chua_nhan_dien(buoc_frame=buoc_frame, fps=ts_vid["fps"])
+                    st.session_state["thong_ke_video"] = _thong_ke_ngam_hud(chi_so, da_chay_s)
+            else:
+                st.session_state.vid_dang_chay = False
+
+            co_dung_luong.set()
+            cap.release()
+            thanh_vid.empty()
+            tong_thuc_vid_s = time.perf_counter() - t_bat_dau_vid
+            st.session_state["ds_xe_video_cho_luu"] = bo_ngam_hud.lay_danh_sach_chot_duy_nhat()
+            st.session_state["ds_xe_video_loi"] = bo_ngam_hud.lay_danh_sach_xe_chua_nhan_dien(buoc_frame=buoc_frame, fps=ts_vid["fps"])
+            st.session_state["thong_ke_video"] = _thong_ke_ngam_hud(chi_so, tong_thuc_vid_s)
+
         # ----------------- NHÁNH 1: XỬ LÝ NGẦM BATCH TRỰC TIẾP (NHANH NHẤT) -----------------
-        if la_xu_ly_ngam and not giu_cat_xe_goc_rong:
+        elif la_xu_ly_ngam and not giu_cat_xe_goc_rong:
             bo_batch = BoQuetVideoBatchTrucTiep(chieu_rong_luu_anh=1280)
             bo_batch.dat_lai()
             co_lo_vid = 16
