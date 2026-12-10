@@ -61,3 +61,22 @@ SUA_VI_TRI_3 = {"I": "1", "O": "0", "Q": "0"}
 # Tham số xử lý mặc định
 TY_LE_PADDING_CROP = 0.08
 NGUONG_HOP_LE_FORMAT = 0.60
+
+# Ghép vết Video quét lô: chặn nhánh "gộp chỉ theo vị trí" khi xe sau dừng đúng chỗ xe trước vừa rời
+GOP_VET_LECH_KHAC_XE = 3     # chuỗi mới lệch >= 3 ký tự so với chuỗi mạnh của vết => coi là xe khác
+GOP_VET_SO_LAN_MANH = 3      # vết được coi là "mạnh" khi chuỗi chính đã đọc >= 3 lần
+GOP_VET_CONF_TACH = 0.90     # chỉ tách khi lần đọc mới đủ tự tin
+
+# Phát hiện video đứng hình (luồng ghi / stream bị treo, lặp lại 1 frame nhiều giây rồi nhảy cóc)
+NGUONG_FRAME_LAP = 0.10        # sai khác TB (ảnh xám 160x80) dưới mức này => frame lặp
+NGUONG_NHAY_SAU_DUNG = 2.0     # frame đầu tiên sau đoạn lặp sai khác >= mức này => hình đã nhảy cóc
+GIAY_DUNG_HINH_TOI_THIEU = 1.0 # đoạn lặp kéo dài >= số giây này mới coi là đứng hình
+# Cửa sổ theo dõi sau đứng hình: đoạn đứng hình có thể kết thúc bằng 1-2 frame chuyển tiếp (đổi nhẹ) rồi mới nhảy cóc thật.
+# Đo trên 3 video ngày: nhảy trễ 29-49; cửa sổ không phải đứng hình cao nhất 3.77
+SO_BUOC_THEO_DOI_SAU_DUNG = 3     # số bước CÓ thay đổi sau đoạn đứng hình vẫn được phép xóa track
+NGUONG_NHAY_TRE_SAU_DUNG = 8.0    # ngưỡng cho bước 2..N (cao hơn để không nhầm với xe vừa lăn bánh)
+GIAY_CUA_SO_SAU_DUNG = 1.0        # cửa sổ tự đóng sau số giây này (tính cả frame lặp xen giữa)
+# Quét lại sau đứng hình: sau mọi đoạn lặp >= GIAY_DUNG_HINH_TOI_THIEU, cảnh có thể đã đổi => quét biển mọi ID (bỏ chu kỳ nghỉ)
+GIAY_QUET_LAI_SAU_DUNG = 1.0
+# Tách hồ sơ khi 1 ID ByteTrack chuyển sang xe khác (dùng chung GOP_VET_LECH_KHAC_XE, GOP_VET_CONF_TACH)
+SO_BUOC_CHO_TACH_HO_SO = 6        # chuỗi lạ phải được đọc lại trong vòng số bước này mới tách

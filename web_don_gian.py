@@ -885,6 +885,7 @@ else:
                     bat_chuan_hoa=bat_chuan_hoa,
                     model_version=PHIEN_BAN_MO_HINH,
                     ve_hud=can_ve_hud,
+                    giay_moi_buoc=buoc_frame / max(1.0, float(ts_vid["fps"] or 0.0)),
                 )
                 tong_ai_vid_ms += kq_v["tong_ms"]
 

@@ -47,3 +47,9 @@ mo_hinh/yolo_detect_hon_hop.pt
 .idea/
 .DS_Store
 Thumbs.db
+
+# Tài liệu kế hoạch(không đẩy lên repo)
+KE_HOACH_TIEN_XU_LY.md
+
+# Tài liệu review nội bộ (không đẩy lên repo)
+REVIEW_*.md

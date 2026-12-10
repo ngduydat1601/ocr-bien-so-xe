@@ -11,7 +11,22 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from ultralytics import YOLO
 
-from nguon.cau_hinh import LOP_PHUONG_TIEN_COCO, PHIEN_BAN_MO_HINH, TY_LE_PADDING_CROP
+from nguon.cau_hinh import (
+    GIAY_CUA_SO_SAU_DUNG,
+    GIAY_DUNG_HINH_TOI_THIEU,
+    GIAY_QUET_LAI_SAU_DUNG,
+    GOP_VET_CONF_TACH,
+    GOP_VET_LECH_KHAC_XE,
+    GOP_VET_SO_LAN_MANH,
+    LOP_PHUONG_TIEN_COCO,
+    NGUONG_FRAME_LAP,
+    NGUONG_NHAY_SAU_DUNG,
+    NGUONG_NHAY_TRE_SAU_DUNG,
+    PHIEN_BAN_MO_HINH,
+    SO_BUOC_CHO_TACH_HO_SO,
+    SO_BUOC_THEO_DOI_SAU_DUNG,
+    TY_LE_PADDING_CROP,
+)
 from nguon.mo_hinh_ai import doc_ky_tu_bang_svtr26, doc_lo_ky_tu_svtr26
 from nguon.tien_xu_ly import (
     chuan_hoa_bien_so_vn,
@@ -183,6 +198,24 @@ def _cap_nhat_bau_chon_va_chot(
     return ung_vien_tot
 
 
+def _chu_ky_khung(khung_bgr: np.ndarray) -> np.ndarray:
+    """Ảnh xám thu nhỏ 160x80 dùng để so 2 frame liên tiếp (phát hiện video đứng hình)."""
+    nho = cv2.resize(khung_bgr, (160, 80), interpolation=cv2.INTER_AREA)
+    return cv2.cvtColor(nho, cv2.COLOR_BGR2GRAY).astype(np.float32)
+
+
+def _xoa_vet_tracker(mo_hinh_xe: YOLO) -> bool:
+    """Xóa mọi track đang theo dõi của ByteTrack nhưng GIỮ bộ đếm ID
+    (tracker.reset() đánh số lại từ 1 sẽ trùng với hồ sơ #ID cũ)."""
+    du_doan = getattr(mo_hinh_xe, "predictor", None)
+    ds_tracker = getattr(du_doan, "trackers", None) or []
+    for tracker in ds_tracker:
+        tracker.tracked_stracks = []
+        tracker.lost_stracks = []
+        tracker.removed_stracks = []
+    return bool(ds_tracker)
+
+
 class BoTheoDoiVideoHUD:
     """Quản lý trạng thái theo dõi phương tiện (#ID), bầu chọn biển số ổn định và dựng giao diện HUD."""
 
@@ -193,14 +226,155 @@ class BoTheoDoiVideoHUD:
         self.quy_dao: dict[int, deque[tuple[int, int]]] = {}
         self.ho_so_xe: dict[int, dict] = {}
         self.buoc_hien_tai = 0
+        self._dat_lai_dung_hinh()
+        self._dat_lai_tach_ho_so()
+
+    _KHOA_TACH_DAU = 1_000_000  # khóa của hồ sơ tách bắt đầu từ đây để không trùng ID ByteTrack
+
+    def _dat_lai_tach_ho_so(self) -> None:
+        # Tách hồ sơ: ID ByteTrack -> khóa hồ sơ nội bộ. Mặc định khóa = ID ByteTrack; hồ sơ tách ra có khóa từ _KHOA_TACH_DAU
+        self.anh_xa_id: dict[int, int] = {}
+        self._dem_khoa_tach = 0
+        self._so_lan_tach_theo_track: dict[int, int] = {}
+        self.so_lan_tach_ho_so = 0
+        self.so_lan_huy_cho_tach = 0
+
+    def _tao_ho_so(self, khoa: int, ma_track: int, ten_loai: str, nhan: str) -> dict:
+        return {
+            "id": khoa,
+            "id_track": ma_track,
+            "nhan": nhan,  # nhãn hiển thị: "#19", hồ sơ tách từ #19: "#19.2"
+            "loai_xe": ten_loai,
+            "diem_loai_xe": {},
+            "diem_bau_chon": {},
+            "anh_theo_bien": {},
+            "bien_chot": "",
+            "ocr_tot_nhat": 0.0,
+            "lan_quet_cuoi": -99,
+            "buoc_dau": self.buoc_hien_tai,
+            "buoc_thay_cuoi": 0,
+            "so_buoc_thay": 0,
+            "dt_hien_max": 0,
+            "tam_dau_norm": (0.0, 0.0),
+            "tam_cuoi_norm": (0.0, 0.0),
+            "anh_canh_loi_bytes": b"",
+            "hop_xe_anh_loi": (0, 0, 0, 0),
+            "hop_bien_anh_loi": None,
+            "crop_bien_loi": None,
+            "so_lan_quet_bien": 0,
+            "det_bien_max": 0.0,
+            "ly_do_loc_bien": {},
+            "ocr_tho_tot_nhat": ("", 0.0, ""),
+            "diem_tho_max": -1.0,
+        }
+
+    def _tach_ho_so(self, hs_cu: dict) -> dict:
+        """ID ByteTrack của hs_cu đã chuyển sang xe khác => tạo hồ sơ mới, trỏ ID ByteTrack vào hồ sơ mới.
+        Hồ sơ cũ giữ nguyên (biển đã chốt của xe trước vẫn còn)."""
+        ma_track = hs_cu["id_track"]
+        self._dem_khoa_tach += 1
+        khoa_moi = self._KHOA_TACH_DAU + self._dem_khoa_tach
+        lan = self._so_lan_tach_theo_track.get(ma_track, 1) + 1
+        self._so_lan_tach_theo_track[ma_track] = lan
+        hs_moi = self._tao_ho_so(khoa_moi, ma_track, hs_cu["loai_xe"], f"#{ma_track}.{lan}")
+        # Đặc trưng thân xe lấy từ lần thấy gần nhất (xe mới đang ở đúng khung bao đó)
+        hs_moi["diem_loai_xe"] = {hs_cu["loai_xe"]: 1.0}
+        hs_moi["buoc_thay_cuoi"] = self.buoc_hien_tai
+        hs_moi["so_buoc_thay"] = 1
+        hs_moi["tam_dau_norm"] = hs_moi["tam_cuoi_norm"] = hs_cu["tam_cuoi_norm"]
+        hs_moi["lan_quet_cuoi"] = self.buoc_hien_tai
+        self.ho_so_xe[khoa_moi] = hs_moi
+        self.anh_xa_id[ma_track] = khoa_moi
+        self.so_lan_tach_ho_so += 1
+        return hs_moi
+
+    @staticmethod
+    def _bo_phieu(hs: dict, phieu: dict, nguong_diem_chot: float) -> None:
+        """Cộng 1 lần đọc VALID vào hồ sơ: giữ ảnh đẹp nhất theo từng chuỗi rồi cập nhật bầu chọn / chốt."""
+        text = phieu["text"]
+        cu = hs["anh_theo_bien"].get(text)
+        if cu is None or phieu["diem_qh"] >= cu[0]:
+            hs["anh_theo_bien"][text] = (
+                phieu["diem_qh"],
+                phieu["conf"],
+                phieu["anh"],
+                phieu["con_choi"],
+                phieu["lay_bytes"](),
+                phieu["du_lieu_db"],
+            )
+        _cap_nhat_bau_chon_va_chot(hs, text, phieu["conf"], phieu["tam"], phieu["buoc"], nguong_diem_chot)
+        if hs["bien_chot"]:
+            hs["anh_canh_loi_bytes"] = b""
+            hs["crop_bien_loi"] = None
+
+    def _dat_lai_dung_hinh(self) -> None:
+        self._chu_ky_truoc: np.ndarray | None = None
+        self._so_buoc_lap = 0
+        self._buoc_sau_dung = 0  # > 0: đang ở bước có thay đổi thứ mấy ngay sau một đoạn đứng hình (cửa sổ theo dõi sau đứng hình)
+        self._so_buoc_tu_khi_mo = 0  # số bước (kể cả frame lặp) kể từ khi mở cửa sổ theo dõi sau đứng hình
+        self._ds_xe_frame_cuoi: list[dict] = []
+        self.so_lan_xoa_tracker = 0
+        self.so_lan_xoa_tracker_tre = 0  # số lần xóa ở bước 2..N (chỉ cửa sổ theo dõi sau đứng hình mới bắt được)
+        self.so_buoc_bo_qua_dung_hinh = 0
+        self._quet_lai_den_buoc = -1  # quét lại sau đứng hình: đến hết bước này thì bỏ chu kỳ nghỉ (quét biển mọi ID)
 
     def dat_lai(self, mo_hinh_xe: YOLO | None = None) -> None:
         """Xóa lịch sử quỹ đạo & bộ đếm #ID khi chuyển sang video mới."""
         self.quy_dao.clear()
         self.ho_so_xe.clear()
         self.buoc_hien_tai = 0
+        self._dat_lai_dung_hinh()
+        self._dat_lai_tach_ho_so()
         if mo_hinh_xe is not None and getattr(mo_hinh_xe, "predictor", None) is not None:
             mo_hinh_xe.predictor = None
+
+    def _kiem_tra_dung_hinh(self, khung_goc_bgr: np.ndarray, mo_hinh_xe: YOLO, giay_moi_buoc: float) -> bool:
+        """Theo dõi video đứng hình (frame lặp >= GIAY_DUNG_HINH_TOI_THIEU giây).
+        - Trả về True nếu frame này nằm trong đoạn đứng hình => bỏ qua AI (không có thông tin mới).
+        - Khi hình chạy lại bằng một bước nhảy cóc: xóa track ByteTrack để xe xuất hiện sau đó nhận #ID mới,
+          tránh xe sau bị gán vào #ID (đã chốt biển) của xe trước.
+        - Bước nhảy có thể đến trễ (sau 1-2 frame chuyển tiếp đổi nhẹ) => theo dõi thêm
+          SO_BUOC_THEO_DOI_SAU_DUNG bước có thay đổi; bước 1 dùng NGUONG_NHAY_SAU_DUNG, các bước sau dùng
+          NGUONG_NHAY_TRE_SAU_DUNG (cao hơn, để xe vừa lăn bánh sau cảnh tĩnh không làm xóa track)."""
+        chu_ky = _chu_ky_khung(khung_goc_bgr)
+        truoc, self._chu_ky_truoc = self._chu_ky_truoc, chu_ky
+        if truoc is None or truoc.shape != chu_ky.shape:
+            self._so_buoc_lap = 0
+            self._buoc_sau_dung = 0
+            return False
+
+        sai_khac = float(np.abs(chu_ky - truoc).mean())
+        if self._buoc_sau_dung:
+            # Giới hạn thời gian thực của cửa sổ: cảnh có nhiều đoạn lặp ngắn xen kẽ không được giữ cửa sổ mở mãi
+            self._so_buoc_tu_khi_mo += 1
+            if self._so_buoc_tu_khi_mo * giay_moi_buoc > GIAY_CUA_SO_SAU_DUNG:
+                self._buoc_sau_dung = 0
+        if sai_khac < NGUONG_FRAME_LAP:
+            self._so_buoc_lap += 1
+            return self._so_buoc_lap * giay_moi_buoc >= GIAY_DUNG_HINH_TOI_THIEU
+
+        # Cửa sổ theo dõi chỉ đếm bước CÓ thay đổi: frame lặp xen giữa (vd. chuyển tiếp -> lặp 2 frame -> nhảy cóc,
+        # đo được ở video 30 phút 24:56) không mang tin "hình đã chạy lại" nên không làm cửa sổ hết hạn.
+        if self._so_buoc_lap * giay_moi_buoc >= GIAY_DUNG_HINH_TOI_THIEU:
+            self._buoc_sau_dung = 1
+            self._so_buoc_tu_khi_mo = 0
+            # Quét lại sau đứng hình: cảnh có thể đã đổi trong lúc đứng hình dù không có bước nhảy đủ lớn => quét lại mọi ID một lúc
+            self._quet_lai_den_buoc = self.buoc_hien_tai + int(np.ceil(GIAY_QUET_LAI_SAU_DUNG / max(1e-3, giay_moi_buoc)))
+        elif self._buoc_sau_dung:
+            self._buoc_sau_dung += 1
+            if self._buoc_sau_dung > SO_BUOC_THEO_DOI_SAU_DUNG:
+                self._buoc_sau_dung = 0
+
+        if self._buoc_sau_dung:
+            nguong = NGUONG_NHAY_SAU_DUNG if self._buoc_sau_dung == 1 else NGUONG_NHAY_TRE_SAU_DUNG
+            if sai_khac >= nguong:
+                if _xoa_vet_tracker(mo_hinh_xe):
+                    self.so_lan_xoa_tracker += 1
+                    if self._buoc_sau_dung > 1:
+                        self.so_lan_xoa_tracker_tre += 1
+                self._buoc_sau_dung = 0
+        self._so_buoc_lap = 0
+        return False
 
     def xu_ly_khung_video(
         self,
@@ -215,8 +389,10 @@ class BoTheoDoiVideoHUD:
         bat_chuan_hoa: bool = True,
         model_version: str = PHIEN_BAN_MO_HINH,
         ve_hud: bool = True,
+        giay_moi_buoc: float | None = None,
     ) -> dict:
-        """Chạy theo dõi xe + đọc biển thích nghi mọi độ phân giải (144p → 4K) + tùy chọn bỏ vẽ HUD khi quét nhanh."""
+        """Chạy theo dõi xe + đọc biển thích nghi mọi độ phân giải (144p → 4K) + tùy chọn bỏ vẽ HUD khi quét nhanh.
+        giay_moi_buoc = buoc_frame / fps (để đo độ dài đoạn video đứng hình); None => coi 1 bước ~ 0.133 s (15 FPS, nhảy 2)."""
         self.buoc_hien_tai += 1
         h_goc, w_goc = khung_goc_bgr.shape[:2]
         ty_le_hien = self.chieu_rong_hien / float(max(1, w_goc))
@@ -229,6 +405,20 @@ class BoTheoDoiVideoHUD:
         )
         ty_le_nguoc = 1.0 / ty_le_hien
         dung_fp16 = thiet_bi != "cpu"
+
+        # 0. Video đứng hình: bỏ qua AI trên frame lặp, giữ nguyên HUD; khi hình nhảy cóc lại thì xóa track cũ
+        if self._kiem_tra_dung_hinh(khung_goc_bgr, mo_hinh_xe, giay_moi_buoc or (2.0 / 15.0)):
+            self.so_buoc_bo_qua_dung_hinh += 1
+            ds_xe_cu = [x for x in self._ds_xe_frame_cuoi if x["id"] in self.ho_so_xe]
+            return {
+                "anh_ve": self._ve_giao_dien_hud(khung_hien, ds_xe_cu) if ve_hud else None,
+                "xe_ms": 0.0,
+                "bien_ocr_ms": 0.0,
+                "tong_ms": 0.0,
+                "so_xe_khung_hinh": len(ds_xe_cu),
+                "tong_xe_da_chot_bien": sum(1 for v in self.ho_so_xe.values() if v["bien_chot"]),
+                "dung_hinh": True,
+            }
 
         # 1. Phát hiện & theo dõi phương tiện trên khung 1280px (tự hạ ngưỡng nhẹ nếu nguồn 144p..360p mờ)
         conf_xe_thuc = min(float(nguong_conf_xe), 0.22) if h_goc <= 360 else float(nguong_conf_xe)
@@ -261,34 +451,11 @@ class BoTheoDoiVideoHUD:
                 x1, y1 = int(xh1 * ty_le_nguoc), int(yh1 * ty_le_nguoc)
                 x2, y2 = int(xh2 * ty_le_nguoc), int(yh2 * ty_le_nguoc)
                 ten_loai = LOP_PHUONG_TIEN_COCO.get(int(ma_lop), "Xe")
-                hs = self.ho_so_xe.setdefault(
-                    int(ma_id),
-                    {
-                        "id": int(ma_id),
-                        "loai_xe": ten_loai,
-                        "diem_loai_xe": {},
-                        "diem_bau_chon": {},
-                        "anh_theo_bien": {},
-                        "bien_chot": "",
-                        "ocr_tot_nhat": 0.0,
-                        "lan_quet_cuoi": -99,
-                        "buoc_dau": self.buoc_hien_tai,
-                        "buoc_thay_cuoi": 0,
-                        "so_buoc_thay": 0,
-                        "dt_hien_max": 0,
-                        "tam_dau_norm": (0.0, 0.0),
-                        "tam_cuoi_norm": (0.0, 0.0),
-                        "anh_canh_loi_bytes": b"",
-                        "hop_xe_anh_loi": (0, 0, 0, 0),
-                        "hop_bien_anh_loi": None,
-                        "crop_bien_loi": None,
-                        "so_lan_quet_bien": 0,
-                        "det_bien_max": 0.0,
-                        "ly_do_loc_bien": {},
-                        "ocr_tho_tot_nhat": ("", 0.0, ""),
-                        "diem_tho_max": -1.0,
-                    },
-                )
+                ma_track = int(ma_id)
+                ma_id = self.anh_xa_id.get(ma_track, ma_track)  # khóa hồ sơ (khác ID ByteTrack nếu hồ sơ đã được tách)
+                hs = self.ho_so_xe.get(ma_id)
+                if hs is None:
+                    hs = self.ho_so_xe[ma_id] = self._tao_ho_so(ma_id, ma_track, ten_loai, f"#{ma_track}")
                 hs["diem_loai_xe"][ten_loai] = hs["diem_loai_xe"].get(ten_loai, 0.0) + float(conf_xe)
                 hs["loai_xe"] = max(hs["diem_loai_xe"], key=hs["diem_loai_xe"].get)
                 hs["buoc_thay_cuoi"] = self.buoc_hien_tai
@@ -316,6 +483,8 @@ class BoTheoDoiVideoHUD:
                     "box_goc": (max(0, x1), max(0, y1), min(w_goc, x2), min(h_goc, y2)),
                 })
 
+        self._ds_xe_frame_cuoi = ds_xe_frame
+
         # 2. Cắt crop xe ở độ phân giải gốc (tự phóng nét BICUBIC nếu video 144p..360p, thu gọn 768px nếu 4K)
         ds_crop_xe: list[np.ndarray] = []
         ds_meta_xe: list[tuple[dict, float]] = []
@@ -328,7 +497,15 @@ class BoTheoDoiVideoHUD:
                 else True
             )
             chu_ky_nghi = 2 if anh_hien_tai_con_choi else 6
-            if tong_diem_chot >= 2.7 and (self.buoc_hien_tai - hs["lan_quet_cuoi"]) < chu_ky_nghi:
+            dang_quet_lai_sau_dung = self.buoc_hien_tai <= self._quet_lai_den_buoc  # quét lại sau đứng hình
+            # Đang chờ xác nhận xe khác để tách hồ sơ (phiếu chờ còn hạn) => quét ngay
+            dang_cho_tach = self.buoc_hien_tai - hs.get("cho_tach", {}).get("buoc", -10**9) <= SO_BUOC_CHO_TACH_HO_SO
+            if (
+                tong_diem_chot >= 2.7
+                and not dang_quet_lai_sau_dung
+                and not dang_cho_tach
+                and (self.buoc_hien_tai - hs["lan_quet_cuoi"]) < chu_ky_nghi
+            ):
                 continue
             x1, y1, x2, y2 = xe["box_goc"]
             crop_xe = khung_goc_bgr[y1:y2, x1:x2]
@@ -516,16 +693,27 @@ class BoTheoDoiVideoHUD:
 
                     if ocr_conf < nguong_ocr_min or trang_thai != "VALID" or ma_id in da_bau_chon_frame:
                         continue
-                    da_bau_chon_frame.add(ma_id)
 
                     # Chấm điểm trên ảnh gốc để ưu tiên giữ frame tự nhiên không chói; nén JPEG khung toàn cảnh để chạy video 30 phút cực nhẹ RAM
                     diem_quang_hoc, con_choi = _cham_diem_quang_hoc_crop(crop_bien, ocr_conf)
-                    cu = hs["anh_theo_bien"].get(text_chuan)
-                    if cu is None or diem_quang_hoc >= cu[0]:
+
+                    def _lay_bytes_khung() -> bytes:
+                        nonlocal bytes_khung_sach
                         if bytes_khung_sach is None:
                             ok_jpg, buf_jpg = cv2.imencode(".jpg", khung_hien, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
                             bytes_khung_sach = buf_jpg.tobytes() if ok_jpg else b""
-                        du_lieu_db = {
+                        return bytes_khung_sach
+
+                    phieu = {
+                        "text": text_chuan,
+                        "conf": float(ocr_conf),
+                        "tam": tam_norm_b,
+                        "buoc": self.buoc_hien_tai,
+                        "diem_qh": diem_quang_hoc,
+                        "con_choi": con_choi,
+                        "anh": anh_luu_hud,
+                        "lay_bytes": _lay_bytes_khung,
+                        "du_lieu_db": {
                             "plate_raw": raw_text,
                             "plate_normalized": text_chuan,
                             "plate_color": dinh_dang_nhan_mau_bien(hieu_chinh_mau_theo_dinh_dang(mau_bien, text_chuan)),
@@ -537,20 +725,43 @@ class BoTheoDoiVideoHUD:
                             "total_latency_ms": round(t_xe_ms + det_moi_xe_ms + ocr_moi_bien_ms, 2),
                             "model_version": model_version,
                             "plate_bbox": bbox_hien,
-                        }
-                        hs["anh_theo_bien"][text_chuan] = (
-                            diem_quang_hoc,
-                            float(ocr_conf),
-                            anh_luu_hud,
-                            con_choi,
-                            bytes_khung_sach,
-                            du_lieu_db,
-                        )
+                        },
+                    }
 
-                    _cap_nhat_bau_chon_va_chot(hs, text_chuan, float(ocr_conf), tam_norm_b, self.buoc_hien_tai, nguong_diem_chot)
-                    if hs["bien_chot"]:
-                        hs["anh_canh_loi_bytes"] = b""
-                        hs["crop_bien_loi"] = None
+                    # Tách hồ sơ: ID đã mạnh mà đọc ra chuỗi khác hẳn => có thể ByteTrack đã chuyển ID sang xe sau.
+                    # Lần 1: giữ phiếu chờ (không cộng điểm) và quét lại ngay. Lần 2 trong SO_BUOC_CHO_TACH_HO_SO bước: tách hồ sơ.
+                    # Chuỗi mạnh cũ được đọc lại xen giữa => hủy chờ (biển xe bên cạnh, biển phụ, số sơn trên thùng xe).
+                    sach_moi = _chuoi_chu_so_sach(text_chuan)
+                    chuoi_manh = _chuoi_manh_cua_vet(hs)
+                    cho = hs.get("cho_tach")
+                    if cho is not None:
+                        if chuoi_manh and _tuong_dong_bien_so(sach_moi, chuoi_manh):
+                            del hs["cho_tach"]
+                            self.so_lan_huy_cho_tach += 1
+                            cho = None
+                        elif self.buoc_hien_tai - cho["buoc"] > SO_BUOC_CHO_TACH_HO_SO:
+                            del hs["cho_tach"]
+                            cho = None
+                    la_chuoi_la = (
+                        bool(chuoi_manh)
+                        and float(ocr_conf) >= GOP_VET_CONF_TACH
+                        and _so_ky_tu_lech(sach_moi, chuoi_manh) >= GOP_VET_LECH_KHAC_XE
+                    )
+                    if la_chuoi_la:
+                        if cho is not None and _tuong_dong_bien_so(sach_moi, cho["sach"]):
+                            del hs["cho_tach"]
+                            hs_moi = self._tach_ho_so(hs)
+                            for p in (*cho["phieu"], phieu):
+                                self._bo_phieu(hs_moi, p, nguong_diem_chot)
+                            da_bau_chon_frame.add(ma_id)
+                        else:
+                            bytes_luc_doc = _lay_bytes_khung()  # khung hiện tại sẽ đổi ở bước sau => chốt ảnh ngay
+                            phieu["lay_bytes"] = lambda b=bytes_luc_doc: b
+                            hs["cho_tach"] = {"sach": sach_moi, "buoc": self.buoc_hien_tai, "phieu": [phieu]}
+                        continue
+
+                    da_bau_chon_frame.add(ma_id)
+                    self._bo_phieu(hs, phieu, nguong_diem_chot)
         else:
             t_bien_ms = 0.0
 
@@ -566,6 +777,7 @@ class BoTheoDoiVideoHUD:
             "tong_ms": round(tong_ms, 1),
             "so_xe_khung_hinh": len(ds_xe_frame),
             "tong_xe_da_chot_bien": so_xe_co_bien,
+            "dung_hinh": False,
         }
 
     def lay_danh_sach_chot_duy_nhat(self) -> list[dict]:
@@ -578,8 +790,8 @@ class BoTheoDoiVideoHUD:
             diem_qh, ocr_max, crop_luu, _, bytes_khung_sach, du_lieu_db = hs["anh_theo_bien"][bien]
             so_lan = hs.get("so_lan_theo_bien", {}).get(bien) or max(1, int(round(hs["diem_bau_chon"][bien] / max(0.01, ocr_max))))
             muc = {
-                "ma_id": hs["id"],
-                "nhan_id": f"#{hs['id']}",
+                "ma_id": hs["id_track"],
+                "nhan_id": hs["nhan"],
                 "loai_xe": hs["loai_xe"],
                 "bien_so": bien,
                 "mau_bien": du_lieu_db.get("plate_color", "—"),
@@ -600,7 +812,7 @@ class BoTheoDoiVideoHUD:
         tap_sach_da_chot = {_chuoi_chu_so_sach(v["bien_chot"]) for v in ds_da_chot}
         ket_qua_loi: list[dict] = []
 
-        for hs in sorted(self.ho_so_xe.values(), key=lambda x: x["id"]):
+        for hs in sorted(self.ho_so_xe.values(), key=lambda x: (x["id_track"], x["buoc_dau"])):
             if hs["bien_chot"]:
                 continue
             if hs["so_buoc_thay"] < 4 or hs["dt_hien_max"] < 3200:
@@ -615,6 +827,8 @@ class BoTheoDoiVideoHUD:
 
             la_manh_id_switch = False
             for vc in ds_da_chot:
+                if vc["id_track"] == hs["id_track"]:
+                    continue  # hồ sơ tách cùng ID ByteTrack: là xe khác, không phải mảnh vỡ của nhau
                 noi_tiep_sau = (
                     abs(vc["buoc_dau"] - hs["buoc_thay_cuoi"]) <= 4
                     and float(np.hypot(vc["tam_dau_norm"][0] - hs["tam_cuoi_norm"][0], vc["tam_dau_norm"][1] - hs["tam_cuoi_norm"][1])) <= 0.14
@@ -671,8 +885,8 @@ class BoTheoDoiVideoHUD:
                 )
 
             ket_qua_loi.append({
-                "ma_id": hs["id"],
-                "nhan_id": f"#{hs['id']}",
+                "ma_id": hs["id_track"],
+                "nhan_id": hs["nhan"],
                 "loai_xe": hs["loai_xe"],
                 "thoi_gian_hien": _dinh_dang_khoang_giay(hs["buoc_dau"], hs["buoc_thay_cuoi"], buoc_frame, fps),
                 "so_buoc_thay": hs["so_buoc_thay"],
@@ -716,9 +930,9 @@ class BoTheoDoiVideoHUD:
             hs = self.ho_so_xe[ma_id]
             phan_tram = int(round(xe["conf_xe"] * 100))
             if hs["bien_chot"]:
-                chuoi_nhan = f"#{ma_id} {xe['loai_xe']} {phan_tram}% | {hs['bien_chot']}"
+                chuoi_nhan = f"{hs['nhan']} {xe['loai_xe']} {phan_tram}% | {hs['bien_chot']}"
             else:
-                chuoi_nhan = f"#{ma_id} {xe['loai_xe']} {phan_tram}%"
+                chuoi_nhan = f"{hs['nhan']} {xe['loai_xe']} {phan_tram}%"
             ds_nhan_pil.append((x1, y1, chuoi_nhan))
 
         # 4.2. Ghép video bên trái + cột Bảng HUD bên phải trên cùng 1 khung nền tối
@@ -784,7 +998,7 @@ class BoTheoDoiVideoHUD:
             # Thanh banner nền vàng bên dưới thẻ
             cv2.rectangle(khung, (xt1 + 6, y_banner_top), (xt2 - 6, yt2 - 5), MAU_VANG_BGR, -1)
 
-            tieu_de_the = f"#{hs['id']} {hs['loai_xe']} ({int(round(hs['ocr_tot_nhat'] * 100))}%)"
+            tieu_de_the = f"{hs['nhan']} {hs['loai_xe']} ({int(round(hs['ocr_tot_nhat'] * 100))}%)"
             thong_tin_chu_hud.append((xt1, yt1, y_banner_top, tieu_de_the, hs["bien_chot"]))
 
         # 4.3. Kết xuất toàn bộ chữ Tiếng Việt sắc nét bằng PIL trong 1 lần chuyển đổi duy nhất
@@ -878,6 +1092,27 @@ def _tuong_dong_bien_so(sach_a: str, sach_b: str) -> bool:
     return False
 
 
+def _so_ky_tu_lech(sach_a: str, sach_b: str) -> int:
+    """Khoảng cách Levenshtein giữa 2 chuỗi biển số sạch (số ký tự cần thêm / xóa / thay)."""
+    truoc = list(range(len(sach_b) + 1))
+    for i, ca in enumerate(sach_a, 1):
+        hien = [i]
+        for j, cb in enumerate(sach_b, 1):
+            hien.append(min(truoc[j] + 1, hien[j - 1] + 1, truoc[j - 1] + (ca != cb)))
+        truoc = hien
+    return truoc[-1]
+
+
+def _chuoi_manh_cua_vet(hs: dict) -> str:
+    """Chuỗi chính của vết nếu vết đã "mạnh" (đọc >= GOP_VET_SO_LAN_MANH lần), ngược lại trả về rỗng."""
+    if not hs["diem_bau_chon"]:
+        return ""
+    chuoi = hs["bien_chot"] or max(hs["diem_bau_chon"], key=hs["diem_bau_chon"].get)
+    if hs.get("so_lan_theo_bien", {}).get(chuoi, 0) < GOP_VET_SO_LAN_MANH:
+        return ""
+    return _chuoi_chu_so_sach(chuoi)
+
+
 class BoQuetVideoBatchTrucTiep:
     """Bộ quét ngầm tốc độ tối đa cho Video dài (10p & 30p, 144p → 4K):
     - Bỏ phân loại xe (YOLO26n) & ByteTrack thân xe, gom lô nhiều frame (Batch=16) đẩy thẳng vào YOLOv8n-Eff + SVTR26.
@@ -892,6 +1127,7 @@ class BoQuetVideoBatchTrucTiep:
         self.dem_id = 0
         self.dem_id_loi = 0
         self.buoc_hien_tai = 0
+        self.so_lan_chan_gop = 0
 
     def dat_lai(self) -> None:
         self.ho_so_vet.clear()
@@ -899,6 +1135,7 @@ class BoQuetVideoBatchTrucTiep:
         self.dem_id = 0
         self.dem_id_loi = 0
         self.buoc_hien_tai = 0
+        self.so_lan_chan_gop = 0
 
     def _gop_vao_vet(
         self,
@@ -906,6 +1143,7 @@ class BoQuetVideoBatchTrucTiep:
         sach_moi: str,
         buoc: int,
         id_da_dung_trong_frame: set[int],
+        ocr_conf: float = 1.0,
     ) -> dict:
         cx, cy = tam_norm
         id_tot_nhat = None
@@ -924,6 +1162,13 @@ class BoQuetVideoBatchTrucTiep:
             if cung_chu and kc_tam <= 0.45:
                 diem = 2.0 - kc_tam - 0.01 * kc_buoc
             elif kc_buoc <= 12 and kc_tam <= 0.18:
+                # Xe sau dừng đúng chỗ xe trước vừa rời (hàng chờ barie / video đứng hình):
+                # không gộp nếu vết đã mạnh mà chuỗi mới tự tin và khác hẳn chuỗi chính của vết.
+                if ocr_conf >= GOP_VET_CONF_TACH:
+                    chuoi_manh = _chuoi_manh_cua_vet(hs)
+                    if chuoi_manh and _so_ky_tu_lech(sach_moi, chuoi_manh) >= GOP_VET_LECH_KHAC_XE:
+                        self.so_lan_chan_gop += 1
+                        continue
                 diem = 1.0 - kc_tam - 0.02 * kc_buoc
             else:
                 continue
@@ -1179,7 +1424,7 @@ class BoQuetVideoBatchTrucTiep:
 
                 sach_moi = _chuoi_chu_so_sach(text_chuan)
                 tap_da_dung = da_dung_theo_buoc.setdefault(buoc_nay, set())
-                hs = self._gop_vao_vet(tam_norm, sach_moi, buoc_nay, tap_da_dung)
+                hs = self._gop_vao_vet(tam_norm, sach_moi, buoc_nay, tap_da_dung, float(ocr_conf))
 
                 diem_quang_hoc, con_choi = _cham_diem_quang_hoc_crop(crop_bien, ocr_conf)
                 cu = hs["anh_theo_bien"].get(text_chuan)
