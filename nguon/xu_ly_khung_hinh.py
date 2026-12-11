@@ -15,6 +15,7 @@ from nguon.cau_hinh import (
 )
 from nguon.mo_hinh_ai import doc_ky_tu_bang_svtr26, doc_lo_ky_tu_svtr26
 from nguon.tien_xu_ly import (
+    cai_thien_anh_crop_ocr,
     chuan_hoa_bien_so_vn,
     danh_gia_trang_thai_bien_so,
     dinh_dang_nhan_mau_bien,
@@ -26,7 +27,8 @@ from nguon.tien_xu_ly import (
 
 
 _CLAHE_ANH_TOI = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
-_CLAHE_CROP_TOI = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(4, 4))
+# Bảng tra Gamma giảm sáng nhẹ (gamma=1.45) kéo rõ khung biển khi ảnh bị cháy nắng
+_BANG_GAMMA_CHAY_NANG = np.clip(np.power(np.arange(256, dtype=np.float32) / 255.0, 1.45) * 255.0, 0.0, 255.0).astype(np.uint8)
 
 
 def _la_anh_cat_san_bien_so(cao: int, rong: int) -> bool:
@@ -35,26 +37,17 @@ def _la_anh_cat_san_bien_so(cao: int, rong: int) -> bool:
 
 
 def _nang_sang_anh_toi(anh_bgr: np.ndarray) -> np.ndarray:
-    """Tăng tương phản kênh L bằng CLAHE cho ảnh ban đêm thiếu sáng (giữ nguyên nếu đủ sáng)."""
-    if float(np.mean(anh_bgr)) >= 95.0:
+    """Điều chỉnh ánh sáng kênh L cho Pass 2: tăng tương phản CLAHE nếu tối (< 95), giảm sáng Gamma nếu cháy nắng (> 180)."""
+    tb_sang = float(np.mean(anh_bgr))
+    if 95.0 <= tb_sang <= 180.0:
         return anh_bgr
     lab = cv2.cvtColor(anh_bgr, cv2.COLOR_BGR2LAB)
     l_kenh, a_kenh, b_kenh = cv2.split(lab)
-    return cv2.cvtColor(cv2.merge([_CLAHE_ANH_TOI.apply(l_kenh), a_kenh, b_kenh]), cv2.COLOR_LAB2BGR)
-
-
-def _nang_sang_crop_toi(crop_bgr: np.ndarray) -> tuple[np.ndarray, bool]:
-    """Làm sáng và tăng tương phản vùng crop biển số bị tối đêm (< 92 độ sáng TB)."""
-    if crop_bgr is None or crop_bgr.size == 0 or float(np.mean(crop_bgr)) >= 92.0:
-        return crop_bgr, False
-    lab = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2LAB)
-    l_kenh, a_kenh, b_kenh = cv2.split(lab)
-    p_thap = float(np.percentile(l_kenh, 4))
-    p_cao = max(p_thap + 20.0, float(np.percentile(l_kenh, 98)))
-    l_norm = np.clip((l_kenh.astype(np.float32) - p_thap) / (p_cao - p_thap), 0.0, 1.0)
-    l_sang = (np.power(l_norm, 0.72) * 240.0 + 8.0).astype(np.uint8)
-    l_cuoi = _CLAHE_CROP_TOI.apply(l_sang)
-    return cv2.cvtColor(cv2.merge([l_cuoi, a_kenh, b_kenh]), cv2.COLOR_LAB2BGR), True
+    if tb_sang > 180.0:
+        l_kenh = cv2.LUT(l_kenh, _BANG_GAMMA_CHAY_NANG)
+    else:
+        l_kenh = _CLAHE_ANH_TOI.apply(l_kenh)
+    return cv2.cvtColor(cv2.merge([l_kenh, a_kenh, b_kenh]), cv2.COLOR_LAB2BGR)
 
 
 def ve_hop_bien_len_anh(anh_ve: np.ndarray, hop_bien: list[int], van_ban: str, ocr_conf_01: float) -> np.ndarray:
@@ -245,7 +238,7 @@ def xu_ly_danh_sach_anh_nhanh(
                 text_cuoi = chuan_hoa_bien_so_vn(raw_text, mau_bien) if bat_chuan_hoa else raw_text
                 trang_thai_format = danh_gia_trang_thai_bien_so(text_cuoi, ocr_conf, mau_bien=mau_bien)
                 if trang_thai_format != "VALID" or ocr_conf < 0.85:
-                    crop_sang, da_nang = _nang_sang_crop_toi(anh_crop_goc)
+                    crop_sang, da_nang = cai_thien_anh_crop_ocr(anh_crop_goc)
                     if da_nang:
                         raw_s, conf_s = doc_ky_tu_bang_svtr26(crop_sang, bo_svtr_onnx[0], bo_svtr_onnx[1])
                         text_s = chuan_hoa_bien_so_vn(raw_s, mau_bien) if bat_chuan_hoa else raw_s

@@ -562,9 +562,65 @@ def danh_gia_trang_thai_bien_so(
 
 
 def trich_nhan_tu_ten_file(ten_file: str) -> str | None:
-    """Tách nhãn biển số thật từ tên file nếu có dạng '<BIEN_SO>_...jpg' hoặc '<BIEN_SO>.jpg'."""
-    phan_dau = Path(ten_file).stem.split("_")[0]
-    sach = _lam_sach_chuoi_bien_so(phan_dau)
-    if _khop_dinh_dang_bien_so(sach):
-        return sach
+    """Tách nhãn biển số thật từ tên file dạng '<BIEN_SO>_...jpg' hoặc '<id>_..._<BIEN_SO>_...jpg'."""
+    cac_phan = Path(ten_file).stem.split("_")
+    for phan in cac_phan:
+        sach = _lam_sach_chuoi_bien_so(phan)
+        if not sach.isdigit() and _khop_dinh_dang_bien_so(sach):
+            return sach
     return None
+
+
+_CLAHE_CROP_TOI = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(4, 4))
+_CLAHE_KHU_LOA = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(4, 4))
+_BANG_GAMMA_KHU_LOA_135 = np.clip(np.power(np.arange(256, dtype=np.float32) / 255.0, 1.35) * 255.0, 0.0, 255.0).astype(np.uint8)
+_BANG_GAMMA_KHU_LOA_165 = np.clip(np.power(np.arange(256, dtype=np.float32) / 255.0, 1.65) * 255.0, 0.0, 255.0).astype(np.uint8)
+
+
+def nang_sang_crop_toi(crop_bgr: np.ndarray) -> tuple[np.ndarray, bool]:
+    """Làm sáng và tăng tương phản vùng crop biển số bị tối đêm (< 92 độ sáng TB)."""
+    if crop_bgr is None or crop_bgr.size == 0 or float(np.mean(crop_bgr)) >= 92.0:
+        return crop_bgr, False
+    lab = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2LAB)
+    l_kenh, a_kenh, b_kenh = cv2.split(lab)
+    p_thap = float(np.percentile(l_kenh, 4))
+    p_cao = max(p_thap + 20.0, float(np.percentile(l_kenh, 98)))
+    l_norm = np.clip((l_kenh.astype(np.float32) - p_thap) / (p_cao - p_thap), 0.0, 1.0)
+    l_sang = (np.power(l_norm, 0.72) * 240.0 + 8.0).astype(np.uint8)
+    l_cuoi = _CLAHE_CROP_TOI.apply(l_sang)
+    return cv2.cvtColor(cv2.merge([l_cuoi, a_kenh, b_kenh]), cv2.COLOR_LAB2BGR), True
+
+
+def khu_loa_bien_so(crop_bgr: np.ndarray) -> tuple[np.ndarray, bool]:
+    """Khử lóa nắng / chói đèn trên vùng crop biển số (nén Gamma trước -> CLAHE nhẹ)."""
+    if crop_bgr is None or crop_bgr.size == 0:
+        return crop_bgr, False
+    h, w = crop_bgr.shape[:2]
+    yh1, yh2 = int(h * 0.12), max(int(h * 0.12) + 1, int(h * 0.88))
+    xw1, xw2 = int(w * 0.10), max(int(w * 0.10) + 1, int(w * 0.90))
+    loi = crop_bgr[yh1:yh2, xw1:xw2]
+    if loi.size == 0:
+        return crop_bgr, False
+
+    xam = cv2.cvtColor(loi, cv2.COLOR_BGR2GRAY)
+    tb_sang = float(np.mean(xam))
+    ty_le_choi = float(np.mean(xam >= 235))
+    if tb_sang < 178.0 and ty_le_choi < 0.28:
+        return crop_bgr, False
+
+    do_tuong_phan = float(np.std(xam))
+    bang_gamma = _BANG_GAMMA_KHU_LOA_165 if (tb_sang > 205.0 or do_tuong_phan < 32.0) else _BANG_GAMMA_KHU_LOA_135
+    lab = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2LAB)
+    l_kenh, a_kenh, b_kenh = cv2.split(lab)
+    l_gamma = cv2.LUT(l_kenh, bang_gamma)
+    l_cuoi = _CLAHE_KHU_LOA.apply(l_gamma)
+    return cv2.cvtColor(cv2.merge([l_cuoi, a_kenh, b_kenh]), cv2.COLOR_LAB2BGR), True
+
+
+def cai_thien_anh_crop_ocr(crop_bgr: np.ndarray) -> tuple[np.ndarray, bool]:
+    """Định tuyến phục hồi chất lượng ảnh crop biển số cho Retry OCR (cứu tối hoặc khử lóa)."""
+    if crop_bgr is None or crop_bgr.size == 0:
+        return crop_bgr, False
+    if float(np.mean(crop_bgr)) < 92.0:
+        return nang_sang_crop_toi(crop_bgr)
+    return khu_loa_bien_so(crop_bgr)

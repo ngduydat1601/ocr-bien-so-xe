@@ -25,7 +25,7 @@ cau_hinh_stdout = getattr(sys.stdout, "reconfigure", None)
 if callable(cau_hinh_stdout):
     cau_hinh_stdout(encoding="utf-8")
 
-from luu_csdl import luu_ket_qua_bien_so, luu_nhieu_ket_qua_bien_so
+from luu_csdl import doc_creation_time_video, luu_ket_qua_bien_so, luu_nhieu_ket_qua_bien_so
 from nguon.cau_hinh import (
     KICH_THUOC_SVTR_THEO_TY_LE,
     LOP_PHUONG_TIEN_COCO,
@@ -40,6 +40,12 @@ from nguon.cau_hinh import (
 )
 from nguon.mo_hinh_ai import la_model_fast_plate, nap_mo_hinh_yolo, nap_svtr26_onnx
 from nguon.tien_xu_ly import doc_anh_tu_bytes, doc_anh_unicode, trich_nhan_tu_ten_file
+from nguon.tra_cuu_va_stream import (
+    chuan_bi_ban_ghi_luu_video,
+    hien_thi_che_do_stream_rtsp,
+    hien_thi_che_do_thu_muc_video,
+    hien_thi_tab_tra_cuu_video,
+)
 from nguon.xu_ly_khung_hinh import ve_hop_bien_len_anh, xu_ly_danh_sach_anh_nhanh
 from nguon.xu_ly_video_hud import BoQuetVideoBatchTrucTiep, BoTheoDoiVideoHUD, doc_lo_video_da_luong
 from nguon.xuat_bao_cao import (
@@ -264,10 +270,6 @@ thiet_bi = "0" if co_cuda else "cpu"
 
 with st.sidebar:
     st.header("⚙️ Cấu hình")
-    if co_cuda:
-        st.success(f"GPU CUDA: **{torch.cuda.get_device_name(0)}**")
-    else:
-        st.warning("Đang chạy CPU")
 
     ds_file_detect = [
         ten for ten in NHAN_HIEN_THI_DETECT
@@ -326,14 +328,14 @@ if not duong_dan_detect_chon.exists() or not duong_dan_ocr_chon.exists():
 
 mo_hinh_yolo = tai_yolo_cache(str(duong_dan_detect_chon), thiet_bi)
 bo_svtr_onnx = tai_svtr_cache(str(duong_dan_ocr_chon))
-dang_chay_ocr_gpu = "CUDAExecutionProvider" in bo_svtr_onnx[0].get_providers()
-st.sidebar.caption(
-    f"Detect: {ten_detect_chon} | OCR: {ten_ocr_chon} ({'GPU CUDA' if dang_chay_ocr_gpu else 'CPU'})"
-)
 PHIEN_BAN_MO_HINH = f"{ten_detect_chon} + {ten_ocr_chon}"
 
-# ----------------- CHỌN ĐẦU VÀO: ẢNH HOẶC VIDEO -----------------
-loai_vao = st.radio("Chọn loại đầu vào:", ("🖼️ Ảnh", "🎬 Video"), horizontal=True)
+# ----------------- CHỌN ĐẦU VÀO: ẢNH, VIDEO/STREAM HOẶC TRA CỨU -----------------
+loai_vao = st.radio(
+    "Chọn chế độ:",
+    ("🖼️ Ảnh", "🎬 Video / Stream", "🔍 Tra cứu BSX Video"),
+    horizontal=True,
+)
 
 if loai_vao == "🖼️ Ảnh":
     tm_goi_y_50 = THU_MUC_GOC / "ảnh test" / "IMAGE_PLATE_TEST_OCR" / "50"
@@ -371,17 +373,7 @@ if loai_vao == "🖼️ Ảnh":
             bang_gt_don = doc_bang_dap_an(duong_gt_anh_nhap) if duong_gt_anh_nhap else None
 
             ten_file_xuat_anh = f"KetQua_Anh_{ten_nhan_xuat}"
-            if bang_gt_don:
-                st.caption(
-                    f"📂 Tìm thấy **{len(ds_anh_don):,}** ảnh | "
-                    f"✅ Đáp án: **`{bang_gt_don['ten_file_dap_an']}`** (**{bang_gt_don['so_dong']:,}** dòng) | "
-                    f"📤 File dự kiến khi lưu: **`{ten_file_xuat_anh}.xlsx`** (2 Sheet: `THONG_TIN_CHUNG` + `CHI_TIET_TUNG_ANH`)."
-                )
-            else:
-                st.caption(
-                    f"📂 Tìm thấy **{len(ds_anh_don):,}** ảnh | "
-                    f"📤 File dự kiến khi lưu: **`{ten_file_xuat_anh}.xlsx`** (2 Sheet: `THONG_TIN_CHUNG` + `CHI_TIET_TUNG_ANH`)."
-                )
+            st.caption(f"📂 Tìm thấy **{len(ds_anh_don):,}** ảnh")
 
             if st.button(f"🚀 Chạy xử lý ({len(ds_anh_don):,} ảnh)", type="primary"):
                 thanh_tien_do = st.progress(0.0, text=f"Đang bắt đầu xử lý {len(ds_anh_don):,} ảnh...")
@@ -630,7 +622,66 @@ if loai_vao == "🖼️ Ảnh":
                         if da_co_le:
                             st.caption(f"✅ Ảnh này đã được lưu vào CSDL (ID: {da_luu_tm[duong_dan_xem]}).")
 
+elif loai_vao == "🔍 Tra cứu BSX Video":
+    ds_ma_lop_xe_tc = [ma for ma, ten in LOP_PHUONG_TIEN_COCO.items() if ten in cac_loai_xe_chon] or [2, 3, 5, 7]
+    mo_hinh_xe_tc = tai_yolo_phuong_tien_cache(str(MO_HINH_PHUONG_TIEN), thiet_bi) if MO_HINH_PHUONG_TIEN.exists() else None
+    hien_thi_tab_tra_cuu_video(
+        mo_hinh_xe=mo_hinh_xe_tc,
+        mo_hinh_bien=mo_hinh_yolo,
+        bo_svtr_onnx=bo_svtr_onnx,
+        thiet_bi=thiet_bi,
+        ds_ma_lop_xe=ds_ma_lop_xe_tc,
+        nguong_conf_xe=nguong_conf_xe,
+        nguong_conf_bien=nguong_conf,
+        bat_chuan_hoa=bat_chuan_hoa,
+        phien_ban_mo_hinh=PHIEN_BAN_MO_HINH,
+    )
+
 else:
+    nguon_video_mode = st.radio(
+        "Chọn nguồn Video:",
+        ("📁 1 File Video", "📂 Thư mục nhiều Video", "📡 Luồng Stream (RTSP / Camera)"),
+        horizontal=True,
+    )
+    ds_ma_lop_xe_chung = [ma for ma, ten in LOP_PHUONG_TIEN_COCO.items() if ten in cac_loai_xe_chon]
+
+    if nguon_video_mode != "📁 1 File Video":
+        if not MO_HINH_PHUONG_TIEN.exists():
+            st.error(f"Thiếu model phát hiện phương tiện: `{MO_HINH_PHUONG_TIEN}`")
+            st.stop()
+        if not ds_ma_lop_xe_chung:
+            st.warning("Hãy chọn ít nhất 1 loại phương tiện ở thanh bên trái.")
+            st.stop()
+        mo_hinh_xe_chung = tai_yolo_phuong_tien_cache(str(MO_HINH_PHUONG_TIEN), thiet_bi)
+        buoc_frame_chung = st.slider("Xử lý mỗi N frame:", 1, 10, 2, key="buoc_frame_stream_batch")
+        if nguon_video_mode == "📂 Thư mục nhiều Video":
+            hien_thi_che_do_thu_muc_video(
+                mo_hinh_xe=mo_hinh_xe_chung,
+                mo_hinh_bien=mo_hinh_yolo,
+                bo_svtr_onnx=bo_svtr_onnx,
+                thiet_bi=thiet_bi,
+                ds_ma_lop_xe=ds_ma_lop_xe_chung,
+                nguong_conf_xe=nguong_conf_xe,
+                nguong_conf_bien=nguong_conf,
+                buoc_frame=buoc_frame_chung,
+                bat_chuan_hoa=bat_chuan_hoa,
+                phien_ban_mo_hinh=PHIEN_BAN_MO_HINH,
+            )
+        else:
+            hien_thi_che_do_stream_rtsp(
+                mo_hinh_xe=mo_hinh_xe_chung,
+                mo_hinh_bien=mo_hinh_yolo,
+                bo_svtr_onnx=bo_svtr_onnx,
+                thiet_bi=thiet_bi,
+                ds_ma_lop_xe=ds_ma_lop_xe_chung,
+                nguong_conf_xe=nguong_conf_xe,
+                nguong_conf_bien=nguong_conf,
+                buoc_frame=buoc_frame_chung,
+                bat_chuan_hoa=bat_chuan_hoa,
+                phien_ban_mo_hinh=PHIEN_BAN_MO_HINH,
+            )
+        st.stop()
+
     vid_goi_y_1 = THU_MUC_GOC / "ảnh test" / "10_PHUT" / "10phut_360p.mp4"
     vid_goi_y_2 = THU_MUC_GOC / "video test" / "clip_000.mp4"
     mac_dinh_vid = str(vid_goi_y_1 if vid_goi_y_1.exists() else (vid_goi_y_2 if vid_goi_y_2.exists() else ""))
@@ -655,7 +706,7 @@ else:
 
     f_gt_vid_tu_dong = tim_file_dap_an_tu_dong(nguon_do_dap_an_vid) if nguon_do_dap_an_vid else None
     duong_gt_vid_nhap = st.text_input(
-        "📄 File đáp án đối chiếu Video (.xlsx / .csv — tự động phát hiện trong thư mục `10_PHUT` / `30_PHUT`, để trống nếu không có):",
+        "📄 File đáp án đối chiếu Video:",
         value=str(f_gt_vid_tu_dong) if f_gt_vid_tu_dong else "",
         key=f"gt_vid_{nguon_do_dap_an_vid}",
     ).strip().strip('"').strip("'")
@@ -669,8 +720,8 @@ else:
     che_do_chay_vid = st.radio(
         "Chế độ xử lý Video:",
         (
-            "🚀 Xử lý ngầm tốc độ tối đa (Không hiển thị hình — Chuyên chạy dữ liệu Test 10p & 30p)",
-            "🖥️ Hiển thị trực quan Bảng HUD thời gian thực (Demo thuyết trình)",
+            "🚀 Xử lý ngầm (không hiển thị hình)",
+            "🖥️ Hiển thị stream",
         ),
         horizontal=True,
     )
@@ -683,7 +734,7 @@ else:
         st.write("")
         if la_xu_ly_ngam:
             giu_cat_xe_goc_rong = st.checkbox(
-                "🔍 Video góc rộng xe ở rất xa (giữ bước cắt phương tiện YOLO26n + ByteTrack chạy ngầm)",
+                "🔍 YOLO26n + ByteTrack chạy ngầm",
                 value=False,
             )
             quet_nhanh_vid = False
@@ -692,26 +743,6 @@ else:
             quet_nhanh_vid = st.checkbox(
                 "⚡ Chỉ cập nhật hình minh họa mỗi 30 bước (giảm tải trình duyệt khi xem video dài)",
                 value=False,
-            )
-
-    if la_xu_ly_ngam:
-        if not giu_cat_xe_goc_rong:
-            st.caption(
-                "⚡ **Luồng Batch Trực Tiếp (`batch=16`):** Bỏ phân loại xe & ByteTrack thân xe, đẩy lô 16 frame/lần thẳng vào GPU + "
-                "gom vết tọa độ biển số siêu nhẹ (tốc độ tối đa cho camera làn xe / video `_crop`)."
-            )
-        else:
-            st.caption(
-                "🔍 **Luồng Góc Rộng 2 Tầng Ngầm:** Giữ cắt vùng xe `YOLO26n + ByteTrack` để soi xe nhỏ ở xa, tắt 100% dựng hình giao diện."
-            )
-
-    if duong_dan_video_chay is not None:
-        ts_xem_truoc = _doc_thong_so_video(duong_dan_video_chay)
-        if ts_xem_truoc["hop_le"]:
-            st.caption(
-                f"🎬 Thông số video: **{ts_xem_truoc['nhan_res']}** | **{ts_xem_truoc['fps']:.1f} FPS** | "
-                f"**{ts_xem_truoc['so_frame']:,} frame** (~**{ts_xem_truoc['thoi_luong_s'] / 60.0:.2f} phút**) | "
-                f"📤 File dự kiến khi lưu: **`KetQua_Video_{ten_file_video_hien}.xlsx`** (2 Sheet: `THONG_TIN_CHUNG` + `CHI_TIET_BIEN_SO`)"
             )
 
     ds_ma_lop_xe = [ma for ma, ten in LOP_PHUONG_TIEN_COCO.items() if ten in cac_loai_xe_chon]
@@ -791,7 +822,7 @@ else:
                             min(1.0, chi_so / tong_frame_vid),
                             text=f"Đang quét ngầm: {chi_so:,}/{tong_frame_vid:,} frame ({chi_so * 100.0 / tong_frame_vid:.1f}%) | {fps_luong_thuc:.1f} frame/s | Ước còn: {con_lai_s:.0f}s",
                         )
-                    st.session_state["ds_xe_video_cho_luu"] = bo_batch.lay_danh_sach_chot_duy_nhat()
+                    st.session_state["ds_xe_video_cho_luu"] = bo_batch.lay_danh_sach_chot_duy_nhat(buoc_frame=buoc_frame, fps=ts_vid["fps"])
                     st.session_state["ds_xe_video_loi"] = bo_batch.lay_danh_sach_xe_chua_nhan_dien(buoc_frame=buoc_frame, fps=ts_vid["fps"])
                     st.session_state["thong_ke_video"] = {
                         "ten_video": ten_file_video_hien,
@@ -813,7 +844,7 @@ else:
             cap.release()
             thanh_vid.empty()
             tong_thuc_vid_s = time.perf_counter() - t_bat_dau_vid
-            st.session_state["ds_xe_video_cho_luu"] = bo_batch.lay_danh_sach_chot_duy_nhat()
+            st.session_state["ds_xe_video_cho_luu"] = bo_batch.lay_danh_sach_chot_duy_nhat(buoc_frame=buoc_frame, fps=ts_vid["fps"])
             st.session_state["ds_xe_video_loi"] = bo_batch.lay_danh_sach_xe_chua_nhan_dien(buoc_frame=buoc_frame, fps=ts_vid["fps"])
             st.session_state["thong_ke_video"] = {
                 "ten_video": ten_file_video_hien,
@@ -885,11 +916,12 @@ else:
                     bat_chuan_hoa=bat_chuan_hoa,
                     model_version=PHIEN_BAN_MO_HINH,
                     ve_hud=can_ve_hud,
+                    giay_moi_buoc=buoc_frame / max(1.0, float(ts_vid["fps"] or 30.0)),
                 )
                 tong_ai_vid_ms += kq_v["tong_ms"]
 
                 if kq_v["tong_xe_da_chot_bien"] != so_chot_truoc or bo_hud.buoc_hien_tai % 20 == 0:
-                    st.session_state["ds_xe_video_cho_luu"] = bo_hud.lay_danh_sach_chot_duy_nhat()
+                    st.session_state["ds_xe_video_cho_luu"] = bo_hud.lay_danh_sach_chot_duy_nhat(buoc_frame=buoc_frame, fps=ts_vid["fps"])
                     st.session_state["ds_xe_video_loi"] = bo_hud.lay_danh_sach_xe_chua_nhan_dien(buoc_frame=buoc_frame, fps=ts_vid["fps"])
                     so_chot_truoc = kq_v["tong_xe_da_chot_bien"]
                     da_chay_s = time.perf_counter() - t_bat_dau_vid
@@ -928,7 +960,7 @@ else:
             cap.release()
             thanh_vid.empty()
             tong_thuc_vid_s = time.perf_counter() - t_bat_dau_vid
-            st.session_state["ds_xe_video_cho_luu"] = bo_hud.lay_danh_sach_chot_duy_nhat()
+            st.session_state["ds_xe_video_cho_luu"] = bo_hud.lay_danh_sach_chot_duy_nhat(buoc_frame=buoc_frame, fps=ts_vid["fps"])
             st.session_state["ds_xe_video_loi"] = bo_hud.lay_danh_sach_xe_chua_nhan_dien(buoc_frame=buoc_frame, fps=ts_vid["fps"])
             st.session_state["thong_ke_video"] = {
                 "ten_video": ten_file_video_hien,
@@ -1074,6 +1106,7 @@ else:
                 "Loại xe": muc["loai_xe"],
                 "Biển số chốt": muc["bien_so"],
                 "Màu biển": muc.get("mau_bien", "—"),
+                "Thời gian (MM:SS)": muc.get("thoi_gian_hien", "—"),
                 "Độ tin cậy OCR (%)": muc["ocr_phan_tram"],
                 "Số lần xác nhận": muc["so_lan_xac_nhan"],
                 "Trạng thái CSDL": (
@@ -1087,7 +1120,7 @@ else:
 
         df_sua = st.data_editor(
             df_vid,
-            disabled=["Mã xe (#ID)", "Loại xe", "Biển số chốt", "Màu biển", "Độ tin cậy OCR (%)", "Số lần xác nhận", "Trạng thái CSDL"],
+            disabled=["Mã xe (#ID)", "Loại xe", "Biển số chốt", "Màu biển", "Thời gian (MM:SS)", "Độ tin cậy OCR (%)", "Số lần xác nhận", "Trạng thái CSDL"],
             use_container_width=True,
             hide_index=True,
             key="bang_chon_luu_video",
@@ -1108,15 +1141,16 @@ else:
                 use_container_width=True,
             ):
                 map_muc = {m["bien_so"]: m for m in ds_cho_luu}
-                lo_luu_vid = []
-                for bs in ds_bien_duoc_tich:
-                    if bs not in map_muc:
-                        continue
-                    muc_luu = map_muc[bs]
-                    anh_goc_giai_nen = doc_anh_tu_bytes(muc_luu["anh_goc_bytes"]) if muc_luu.get("anh_goc_bytes") else None
-                    if anh_goc_giai_nen is None:
-                        anh_goc_giai_nen = muc_luu["anh_crop"]
-                    lo_luu_vid.append((muc_luu["du_lieu_db"], anh_goc_giai_nen, muc_luu["anh_crop"]))
+                ds_muc_luu = [map_muc[bs] for bs in ds_bien_duoc_tich if bs in map_muc]
+                p_vid_hien_tai = Path(duong_dan_video_chay) if duong_dan_video_chay else None
+                creation_dt = doc_creation_time_video(p_vid_hien_tai) if p_vid_hien_tai else None
+                lo_luu_vid = chuan_bi_ban_ghi_luu_video(
+                    ds_muc_luu,
+                    source_type="video",
+                    video_name=p_vid_hien_tai.name if p_vid_hien_tai else ten_file_video_hien,
+                    video_path=str(p_vid_hien_tai) if p_vid_hien_tai else "",
+                    thoi_gian_bat_dau_video=creation_dt,
+                )
                 try:
                     ds_id_vid = luu_nhieu_ket_qua_bien_so(lo_luu_vid)
                 except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
@@ -1129,7 +1163,7 @@ else:
             if bien_da_luu_vid:
                 st.success(f"✅ Đã lưu **{len(bien_da_luu_vid)}/{len(ds_cho_luu)}** phương tiện của video này vào CSDL!")
 
-        with st.expander("🔍 Xem trước ảnh Crop & Toàn cảnh của phương tiện trong danh sách"):
+        with st.expander("🔍 Xem trước ảnh Crop & Toàn cảnh (Lần đầu / Tốt nhất / Lần cuối) của phương tiện"):
             bien_xem_vid = st.selectbox("Chọn biển số muốn kiểm tra:", [m["bien_so"] for m in ds_cho_luu])
             muc_xem = next(m for m in ds_cho_luu if m["bien_so"] == bien_xem_vid)
             px1, px2 = st.columns([1.0, 2.2])
@@ -1137,9 +1171,16 @@ else:
                 st.image(cv2.cvtColor(muc_xem["anh_crop"], cv2.COLOR_BGR2RGB), caption=f"Crop: {bien_xem_vid}", width=240)
                 st.json(muc_xem["du_lieu_db"])
             with px2:
-                anh_toan_canh = doc_anh_tu_bytes(muc_xem["anh_goc_bytes"]) if muc_xem.get("anh_goc_bytes") else None
-                if anh_toan_canh is not None:
-                    st.image(cv2.cvtColor(anh_toan_canh, cv2.COLOR_BGR2RGB), caption="Khung hình toàn cảnh tương ứng", use_container_width=True)
+                anh_dau = doc_anh_tu_bytes(muc_xem["anh_dau_bytes"]) if muc_xem.get("anh_dau_bytes") else None
+                anh_cuoi = doc_anh_tu_bytes(muc_xem["anh_cuoi_bytes"]) if muc_xem.get("anh_cuoi_bytes") else None
+                if anh_dau is not None and anh_cuoi is not None:
+                    c_dau, c_cuoi = st.columns(2)
+                    c_dau.image(cv2.cvtColor(anh_dau, cv2.COLOR_BGR2RGB), caption="Ảnh xuất hiện lần đầu", use_container_width=True)
+                    c_cuoi.image(cv2.cvtColor(anh_cuoi, cv2.COLOR_BGR2RGB), caption="Ảnh xuất hiện lần cuối", use_container_width=True)
+                else:
+                    anh_toan_canh = doc_anh_tu_bytes(muc_xem["anh_goc_bytes"]) if muc_xem.get("anh_goc_bytes") else None
+                    if anh_toan_canh is not None:
+                        st.image(cv2.cvtColor(anh_toan_canh, cv2.COLOR_BGR2RGB), caption="Khung hình toàn cảnh tương ứng", use_container_width=True)
 
     # ----------------- BẢNG CHẨN ĐOÁN PHƯƠNG TIỆN KHÔNG NHẬN DIỆN ĐƯỢC (CÁCH A) -----------------
     ds_xe_loi: list[dict] = st.session_state.get("ds_xe_video_loi", [])
