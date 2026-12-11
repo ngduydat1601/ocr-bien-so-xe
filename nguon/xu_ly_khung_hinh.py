@@ -13,7 +13,7 @@ from nguon.cau_hinh import (
     PHIEN_BAN_MO_HINH,
     TY_LE_PADDING_CROP,
 )
-from nguon.mo_hinh_ai import doc_ky_tu_bang_svtr26, doc_lo_ky_tu_svtr26
+from nguon.mo_hinh_ai import doc_ky_tu_bang_svtr26, doc_lo_ky_tu_svtr26, dung_fp16_yolo
 from nguon.tien_xu_ly import (
     chuan_hoa_bien_so_vn,
     danh_gia_trang_thai_bien_so,
@@ -144,7 +144,7 @@ def xu_ly_danh_sach_anh_nhanh(
                     ds_toan_canh.append((idx_anh, anh_bgr))
 
             # 2. Batch YOLO Detect trên GPU (FP16 Tensor Cores) chỉ cho các ảnh toàn cảnh
-            dung_fp16 = thiet_bi != "cpu"
+            dung_fp16 = dung_fp16_yolo(mo_hinh_yolo, thiet_bi)
             yolo_moi_anh_ms = 0.0
             ds_can_quet_lai: list[tuple[int, np.ndarray]] = []
             if ds_toan_canh:
@@ -297,6 +297,7 @@ def xu_ly_danh_sach_anh_nhanh(
                     duong_dan,
                     {
                         "cac_ket_qua": cac_ket_qua,
+                        "anh_cat_san": _la_anh_cat_san_bien_so(h_lo, w_lo),
                         "yolo_ms": round(yolo_moi_anh_ms, 1),
                         "ocr_ms": round(t_ocr_ms, 1),
                         "tong_ms": round(yolo_moi_anh_ms + t_ocr_ms, 1),

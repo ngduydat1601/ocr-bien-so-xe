@@ -18,7 +18,7 @@ PHIEN_BAN_MO_HINH = "litealpr_yolov8n_eff.pt + ocr_plate_finetuned_v2.onnx"
 LOP_PHUONG_TIEN_COCO = {
     2: "Ô tô",
     7: "Xe tải",
-    5: "Xe buýt",
+    5: "Xe khách/Xe buýt",
     3: "Xe máy",
 }
 
@@ -26,6 +26,16 @@ NHAN_HIEN_THI_DETECT = {
     "litealpr_yolov8n_eff.pt": "LiteALPR YOLOv8n-Eff (litealpr_yolov8n_eff.pt)",
     "litealpr_yolov8n_finetuned.pt": "LiteALPR YOLOv8n Fine-tuned VN (litealpr_yolov8n_finetuned.pt)",
     "yolo_detect_hon_hop.pt": "YOLO Fine-tuned Ô tô + Xe máy (yolo_detect_hon_hop.pt)",
+    "yolo26n_bien_so.pt": "YOLO26n biển số (yolo26n_bien_so.pt)",
+    "yolo11n_bien_so.pt": "YOLO11n biển số (yolo11n_bien_so.pt)",
+    "yolo12n_bien_so.pt": "YOLO12n biển số (yolo12n_bien_so.pt)",
+    "yolo11s_bien_so.pt": "YOLO11s biển số (yolo11s_bien_so.pt)",
+    "yolov8s_bien_so.pt": "YOLOv8s biển số (yolov8s_bien_so.pt)",
+}
+
+# Các checkpoint này dùng FP32 để giữ tọa độ dự đoán ổn định trên CUDA.
+TEN_DETECT_BIEN_FP32 = {
+    "yolo26n_bien_so.pt", "yolo11n_bien_so.pt", "yolo12n_bien_so.pt", "yolo11s_bien_so.pt", "yolov8s_bien_so.pt",
 }
 
 NHAN_HIEN_THI_OCR = {

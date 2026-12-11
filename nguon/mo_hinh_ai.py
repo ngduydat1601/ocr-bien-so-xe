@@ -27,6 +27,7 @@ from ultralytics.utils import LOGGER
 from nguon.cau_hinh import (
     KICH_THUOC_FAST_PLATE,
     KICH_THUOC_SVTR_THEO_TY_LE,
+    TEN_DETECT_BIEN_FP32,
     TU_DIEN_FAST_PLATE,
     TU_DIEN_LITEALPR,
 )
@@ -40,6 +41,11 @@ _CHUAN_HOA_TENSOR = T.Compose([T.ToTensor(), T.Normalize(0.5, 0.5)])
 def nap_mo_hinh_yolo(duong_dan: str) -> YOLO:
     """Nạp mô hình YOLO phát hiện biển số (litealpr_yolov8n_eff.pt)."""
     return YOLO(duong_dan, task="detect")
+
+
+def dung_fp16_yolo(mo_hinh: YOLO, thiet_bi: str) -> bool:
+    ten_model = Path(getattr(mo_hinh, "ckpt_path", None) or "").name
+    return thiet_bi != "cpu" and ten_model not in TEN_DETECT_BIEN_FP32
 
 
 def nap_svtr26_onnx(duong_dan_onnx: str) -> tuple[ort.InferenceSession, str]:

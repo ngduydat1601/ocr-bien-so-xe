@@ -18,6 +18,16 @@ pip install -r yeu_cau_thu_vien.txt
 streamlit run web_don_gian.py --server.port 8503
 ```
 
+### So sánh model trên ảnh
+
+1. Chọn **So sánh model trên ảnh**, rồi nhập đường dẫn tới một ảnh hoặc thư mục ảnh cần quét.
+2. Chọn các detector và OCR cần thử. **Chạy so sánh** quét cùng tập ảnh với mọi cặp đã chọn, dùng chung kích thước ảnh, ngưỡng YOLO và thiết lập chuẩn hóa ở thanh bên.
+3. Xem tỷ lệ khớp đáp án, thời gian và số ảnh toàn cảnh có kết quả. Chọn một cặp để xem kết quả từng ảnh. Chương trình lấy đáp án từ bảng đối chiếu hoặc tên file nếu có. Ảnh cắt sẵn đi thẳng vào OCR.
+
+> **Trọng số YOLO bổ sung:** Nếu muốn thử thêm detector biển số, hãy tìm checkpoint `.pt` đã được huấn luyện để phát hiện biển số trên Hugging Face hoặc từ nguồn phát hành của tác giả. Đặt tệp vào `mo_hinh/`. Web sẽ hiển thị detector khi tên tệp khớp với mục đã đăng ký trong `NHAN_HIEN_THI_DETECT`.
+
+Nếu dùng checkpoint khác, hãy thêm mục cho tên tệp đó vào `NHAN_HIEN_THI_DETECT` trong `nguon/cau_hinh.py`. Web tự liệt kê các tệp OCR ONNX trong thư mục mô hình. Bộ giải mã hiện hỗ trợ SVTR26 và FastPlateOCR.
+
 ---
 
 ## 2. Cấu trúc thư mục chính

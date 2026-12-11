@@ -12,7 +12,7 @@ from PIL import Image, ImageDraw, ImageFont
 from ultralytics import YOLO
 
 from nguon.cau_hinh import LOP_PHUONG_TIEN_COCO, PHIEN_BAN_MO_HINH, TY_LE_PADDING_CROP
-from nguon.mo_hinh_ai import doc_ky_tu_bang_svtr26, doc_lo_ky_tu_svtr26
+from nguon.mo_hinh_ai import doc_ky_tu_bang_svtr26, doc_lo_ky_tu_svtr26, dung_fp16_yolo
 from nguon.tien_xu_ly import (
     chuan_hoa_bien_so_vn,
     danh_gia_trang_thai_bien_so,
@@ -357,7 +357,7 @@ class BoTheoDoiVideoHUD:
                 imgsz=640,
                 conf=conf_bien_predict,
                 iou=0.5,
-                half=dung_fp16,
+                half=dung_fp16_yolo(mo_hinh_bien, thiet_bi),
                 batch=min(16, len(ds_crop_xe)),
                 device=thiet_bi,
                 verbose=False,
@@ -1056,7 +1056,6 @@ class BoQuetVideoBatchTrucTiep:
         so_khung = len(ds_khung_bgr)
         h_goc, w_goc = ds_khung_bgr[0].shape[:2]
         la_res_thap = h_goc <= 480
-        dung_fp16 = thiet_bi != "cpu"
         conf_predict = min(float(nguong_conf_bien), 0.22) if h_goc <= 360 else float(nguong_conf_bien)
 
         # Nếu nguồn siêu mờ (144p..360p), phóng nét nhẹ bằng BICUBIC lên cỡ imgsz trước khi đưa vào YOLO
@@ -1074,7 +1073,7 @@ class BoQuetVideoBatchTrucTiep:
             imgsz=imgsz,
             conf=conf_predict,
             iou=0.5,
-            half=dung_fp16,
+            half=dung_fp16_yolo(mo_hinh_bien, thiet_bi),
             batch=so_khung,
             device=thiet_bi,
             verbose=False,
