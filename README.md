@@ -28,6 +28,15 @@ streamlit run web_don_gian.py --server.port 8503
 
 Nếu dùng checkpoint khác, hãy thêm mục cho tên tệp đó vào `NHAN_HIEN_THI_DETECT` trong `nguon/cau_hinh.py`. Web tự liệt kê các tệp OCR ONNX trong thư mục mô hình. Bộ giải mã hiện hỗ trợ SVTR26 và FastPlateOCR.
 
+### Tìm biển số trong video
+
+1. Chọn **🎬 Video** → **Tìm biển số**, rồi nhập biển số cần tìm.
+2. Nhập đường dẫn tới một tệp video hoặc một thư mục. Chương trình quét cả thư mục con và hỗ trợ các đuôi `.mp4`, `.avi`, `.mov`, `.mkv`, `.webm`.
+3. Nhập **Từ** và **Đến** theo định dạng `HH:MM:SS`. Khoảng thời gian được tính từ đầu mỗi video. **Từ** mặc định là `00:00:00`. Để trống **Đến** để quét tới hết video.
+4. Chọn **Số video chạy đồng thời** (từ 1 đến 8, mặc định là 2) rồi bấm **Tìm biển số**. Bảng tiến độ hiển thị trạng thái, số khung hình đã xử lý, mốc đã quét đến và lỗi nếu có. Bấm **Dừng** để kết thúc lượt quét và giữ các kết quả đã hoàn tất.
+
+Mỗi video tìm thấy biển số có một dòng kết quả gồm tên video, ảnh toàn cảnh gốc và mốc phát của lần xuất hiện đầu tiên và cuối cùng trong khoảng đã quét. Mốc phát hiển thị theo định dạng `HH:MM:SS.mmm`.
+
 ---
 
 ## 2. Cấu trúc thư mục chính
@@ -41,6 +50,7 @@ ocr_bien_so_xe/
 │   ├── tien_xu_ly.py               # Đọc ảnh Unicode, chuẩn hóa & kiểm tra định dạng biển số VN (Ô tô + Xe máy)
 │   ├── mo_hinh_ai.py               # Nạp model GPU & chạy suy luận (YOLO, Gộp 2 Detector NMS, SVTR26 ONNX)
 │   ├── xu_ly_khung_hinh.py         # Xử lý khung hình đơn lẻ & xử lý hàng loạt đa luồng + Batch GPU
+│   ├── xu_ly_video.py              # Tìm biển số theo khoảng thời gian và điều phối quét nhiều video
 │   └── xu_ly_video_hud.py          # Theo dõi phương tiện ByteTrack + Khử lóa & Bảng HUD thời gian thực cho Video
 ├── mo_hinh/
 │   ├── svtr26_hon_hop.onnx         # 🌟 Model SVTR26-Tiny OCR mặc định (Đa năng Ô tô + Xe máy)

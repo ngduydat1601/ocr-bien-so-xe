@@ -5,6 +5,9 @@ Sử dụng mặc định cặp mô hình tối ưu nhất cho cả Ô tô & Xe 
 - Đọc ký tự OCR: svtr26_hon_hop.onnx (SVTR26-Tiny Đa năng Ô tô + Xe máy)
 """
 
+from concurrent.futures import CancelledError
+from functools import partial
+from inspect import signature
 import re
 import sqlite3
 import sys
@@ -42,6 +45,16 @@ from nguon.cau_hinh import (
 from nguon.mo_hinh_ai import dung_fp16_yolo, la_model_fast_plate, nap_mo_hinh_yolo, nap_svtr26_onnx
 from nguon.tien_xu_ly import doc_anh_tu_bytes, doc_anh_unicode, trich_nhan_tu_ten_file
 from nguon.xu_ly_khung_hinh import ve_hop_bien_len_anh, xu_ly_danh_sach_anh_nhanh
+from nguon.xu_ly_video import (
+    DUOI_VIDEO_HOP_LE,
+    HangDoiTimVideo,
+    MoHinhTimVideo,
+    chuan_hoa_bien_tim_kiem,
+    dinh_dang_moc_video,
+    doc_moc_tim_video,
+    liet_ke_video,
+    tao_bo_quan_sat_video,
+)
 from nguon.xu_ly_video_hud import BoQuetVideoBatchTrucTiep, BoTheoDoiVideoHUD, doc_lo_video_da_luong
 from nguon.xuat_bao_cao import (
     _dinh_dang_thoi_gian,
@@ -54,7 +67,6 @@ from nguon.xuat_bao_cao import (
 
 
 DUOI_ANH_HOP_LE = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
-DUOI_VIDEO_HOP_LE = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
 
 
 def _quet_mot_tap_anh_va_doi_chieu(
@@ -227,8 +239,8 @@ st.set_page_config(page_title="Nhận diện Biển số Xe Việt Nam", page_ic
 st.title("🚘 Nhận diện Biển số Xe Việt Nam (YOLO + SVTR26)")
 
 
-@st.cache_resource(max_entries=1)
-def tai_yolo_cache(duong_dan: str, thiet_bi_chay: str, kich_thuoc_anh: int = 640):
+@st.cache_resource(max_entries=2)
+def tai_yolo_cache(duong_dan: str, thiet_bi_chay: str, kich_thuoc_anh: int = 640, cho_tim_kiem: bool = False):
     import numpy as np
     mo_hinh = nap_mo_hinh_yolo(duong_dan)
     dung_fp16 = dung_fp16_yolo(mo_hinh, thiet_bi_chay)
@@ -240,7 +252,7 @@ def tai_yolo_cache(duong_dan: str, thiet_bi_chay: str, kich_thuoc_anh: int = 640
     mo_hinh.predict(
         source=nhap[0], imgsz=kich_thuoc_anh, conf=0.25, half=dung_fp16, device=thiet_bi_chay, verbose=False
     )
-    return mo_hinh
+    return MoHinhTimVideo(mo_hinh) if cho_tim_kiem else mo_hinh
 
 
 @st.cache_resource(max_entries=1)
@@ -259,7 +271,7 @@ def tai_svtr_cache(duong_dan: str):
 
 
 @st.cache_resource
-def tai_yolo_phuong_tien_cache(duong_dan: str, thiet_bi_chay: str):
+def tai_yolo_phuong_tien_cache(duong_dan: str, thiet_bi_chay: str, cho_tim_kiem: bool = False):
     import numpy as np
     mo_hinh = nap_mo_hinh_yolo(duong_dan)
     mo_hinh.predict(
@@ -270,7 +282,119 @@ def tai_yolo_phuong_tien_cache(duong_dan: str, thiet_bi_chay: str):
         device=thiet_bi_chay,
         verbose=False,
     )
-    return mo_hinh
+    return MoHinhTimVideo(mo_hinh) if cho_tim_kiem else mo_hinh
+
+
+def hien_thi_tim_bien_so(tao_bo_quan_sat):
+    tac_vu = st.session_state.get("hang_doi_tim_video")
+    dang_chay = tac_vu is not None and tac_vu.dang_chay()
+    with st.form("tim_bien_so_video"):
+        bien_nhap = st.text_input("Biển số")
+        duong_dan = st.text_input("Đường dẫn file hoặc thư mục video")
+        cot_tu, cot_den, cot_n = st.columns(3)
+        moc_tu = cot_tu.text_input("Từ", value="00:00:00", placeholder="HH:MM:SS")
+        moc_den = cot_den.text_input("Đến", placeholder="HH:MM:SS", help="Để trống để tìm đến hết từng video.")
+        so_video = cot_n.number_input("Số video chạy đồng thời", min_value=1, max_value=8, value=2)
+        bat_dau = st.form_submit_button("Tìm biển số", type="primary", disabled=dang_chay)
+    if bat_dau:
+        try:
+            bien = chuan_hoa_bien_tim_kiem(bien_nhap)
+            if not bien:
+                raise ValueError("Hãy nhập biển số cần tìm.")
+            tu_giay = doc_moc_tim_video(moc_tu, "Từ")
+            den_giay = doc_moc_tim_video(moc_den, "Đến") if moc_den.strip() else None
+            if den_giay is not None and tu_giay > den_giay:
+                raise ValueError("Mốc Từ phải nhỏ hơn hoặc bằng mốc Đến.")
+            ds_video = liet_ke_video(duong_dan.strip().strip('"').strip("'"))
+            tac_vu = HangDoiTimVideo(ds_video, bien, (tu_giay, den_giay), so_video, tao_bo_quan_sat())
+            st.session_state["hang_doi_tim_video"] = tac_vu
+            st.rerun()
+        except Exception as exc:
+            st.error(str(exc))
+
+    if tac_vu is None:
+        return
+
+    @st.fragment(run_every=1.0 if dang_chay else None)
+    def hien_thi_tac_vu():
+        dang_chay_hien_tai = tac_vu.dang_chay()
+        if dang_chay and not dang_chay_hien_tai:
+            st.rerun()
+        if st.button("Dừng", disabled=not dang_chay_hien_tai or tac_vu.su_kien_dung.is_set()):
+            tac_vu.dung()
+            st.rerun()
+
+        tu, den = tac_vu.khoang_giay
+        den_hien = dinh_dang_moc_video(den) if den is not None else "hết video"
+        st.caption(f"Biển số {tac_vu.bien_tim} · Từ {dinh_dang_moc_video(tu)} đến {den_hien}")
+        tien_do = tac_vu.lay_tien_do()
+        cac_hang = []
+        ket_qua = []
+        so_hoan_tat = 0
+        for p, future in tac_vu.tac_vu.items():
+            loi = ""
+            if future.done():
+                try:
+                    kq = future.result()
+                except CancelledError:
+                    trang_thai = "Đã dừng"
+                except Exception as exc:
+                    trang_thai, loi = "Lỗi", str(exc)
+                else:
+                    so_hoan_tat += 1
+                    trang_thai = "Tìm thấy" if kq else "Không tìm thấy"
+                    if kq:
+                        ket_qua.append(kq)
+            elif future.running():
+                trang_thai = "Đang dừng" if tac_vu.su_kien_dung.is_set() else "Đang xử lý"
+            else:
+                trang_thai = "Chờ xử lý"
+            da_doc, tong_frame, giay = tien_do.get(p, (0, None, None))
+            tong_hien = f"{tong_frame:,}".replace(",", ".") if tong_frame is not None else "—"
+            da_doc_hien = f"{da_doc:,}".replace(",", ".")
+            cac_hang.append({
+                "File": str(p),
+                "Trạng thái": trang_thai,
+                "Frame đã xử lý": f"{da_doc_hien}/{tong_hien}",
+                "Đã quét đến": dinh_dang_moc_video(giay) if giay is not None else "",
+                "Chi tiết lỗi": loi,
+            })
+        st.dataframe(cac_hang, hide_index=True)
+
+        if tac_vu.su_kien_dung.is_set():
+            if dang_chay_hien_tai:
+                st.info("Đang dừng tìm kiếm…")
+            else:
+                st.info("Đã dừng tìm kiếm. Bảng chỉ hiện kết quả từ các video đã xử lý xong.")
+
+        if ket_qua:
+            st.subheader(f"Kết quả tìm biển {tac_vu.bien_tim}")
+            do_rong = [1.4, 2, 1.25, 2, 1.25]
+            tham_so_cot = signature(st.columns).parameters
+            tuy_chon_cot = {}
+            if "border" in tham_so_cot:
+                tuy_chon_cot.update(border=True, gap=None)
+            if "vertical_alignment" in tham_so_cot:
+                tuy_chon_cot["vertical_alignment"] = "center"
+            tuy_chon_bang = {"gap": None} if "gap" in signature(st.container).parameters else {}
+            with st.container(**tuy_chon_bang):
+                tieu_de = ("Video", "Ảnh lần đầu", "Mốc phát lần đầu", "Ảnh lần cuối", "Mốc phát lần cuối")
+                for cot, nhan in zip(st.columns(do_rong, **tuy_chon_cot), tieu_de):
+                    cot.markdown(f"**{nhan}**")
+                for kq in ket_qua:
+                    ten, anh_dau, moc_dau, anh_cuoi, moc_cuoi = st.columns(do_rong, **tuy_chon_cot)
+                    ten.text(kq.ten_video)
+                    anh_dau.image(kq.anh_dau)
+                    moc_dau.text(dinh_dang_moc_video(kq.moc_dau[1]))
+                    anh_cuoi.image(kq.anh_cuoi)
+                    moc_cuoi.text(dinh_dang_moc_video(kq.moc_cuoi[1]))
+        elif not dang_chay_hien_tai and not tac_vu.su_kien_dung.is_set():
+            if so_hoan_tat:
+                st.info(f"Không tìm thấy biển số {tac_vu.bien_tim} trong khoảng đã chọn ở các video xử lý thành công.")
+            else:
+                st.warning("Không video nào xử lý thành công. Xem chi tiết lỗi trong bảng tiến độ.")
+
+    hien_thi_tac_vu()
 
 
 def hien_thi_so_sanh_model(
@@ -417,8 +541,11 @@ loai_vao = st.radio(
     "Chọn chế độ:", ("🖼️ Ảnh", "🎬 Video", "So sánh model trên ảnh"), horizontal=True,
 )
 so_sanh_model = loai_vao == "So sánh model trên ảnh"
+la_tim_bien_video = loai_vao == "🎬 Video" and st.radio(
+    "Tác vụ Video", ("Nhận diện video", "Tìm biển số"), horizontal=True,
+) == "Tìm biển số"
 
-if not so_sanh_model:
+if not so_sanh_model and not la_tim_bien_video:
     if not duong_dan_detect_chon.is_file() or not duong_dan_ocr_chon.is_file():
         st.error(f"Thiếu file model bắt buộc: `{duong_dan_detect_chon}` hoặc `{duong_dan_ocr_chon}`.")
         st.stop()
@@ -736,6 +863,20 @@ if loai_vao != "🎬 Video":
                         if da_co_le:
                             st.caption(f"✅ Ảnh này đã được lưu vào CSDL (ID: {da_luu_tm[duong_dan_xem]}).")
 
+elif la_tim_bien_video:
+    def nap_bo_tim_video():
+        if not MO_HINH_PHUONG_TIEN.is_file():
+            raise FileNotFoundError(f"Thiếu model phát hiện phương tiện: {MO_HINH_PHUONG_TIEN}")
+        if not duong_dan_detect_chon.is_file() or not duong_dan_ocr_chon.is_file():
+            raise FileNotFoundError("Thiếu model phát hiện biển hoặc model OCR đã chọn.")
+        return partial(
+            tao_bo_quan_sat_video,
+            tai_yolo_phuong_tien_cache(str(MO_HINH_PHUONG_TIEN), thiet_bi, cho_tim_kiem=True),
+            tai_yolo_cache(str(duong_dan_detect_chon), thiet_bi, imgsz, cho_tim_kiem=True),
+            tai_svtr_cache(str(duong_dan_ocr_chon)), thiet_bi, nguong_conf_xe, nguong_conf, imgsz,
+        )
+
+    hien_thi_tim_bien_so(nap_bo_tim_video)
 else:
     vid_goi_y_1 = THU_MUC_GOC / "ảnh test" / "10_PHUT" / "10phut_360p.mp4"
     vid_goi_y_2 = THU_MUC_GOC / "video test" / "clip_000.mp4"

@@ -1,6 +1,7 @@
 """Luồng xử lý Video 2 tầng (Theo dõi phương tiện ByteTrack + Bắt biển từ crop gốc 4K + Vẽ bảng HUD)."""
 
 from collections import deque
+import math
 from pathlib import Path
 import queue
 import threading
@@ -149,6 +150,7 @@ def _cap_nhat_bau_chon_va_chot(
     tam_norm: tuple[float, float],
     buoc: int,
     nguong_diem_chot: float,
+    can_anh: bool = True,
 ) -> str:
     """Cập nhật điểm bầu chọn có chống thiên lệch đứng yên (Anti-Stationary) + ưu tiên chuỗi đỉnh >= 97%."""
     kc_buoc = buoc - hs.get("buoc_bau_chon_cuoi", -99)
@@ -177,9 +179,9 @@ def _cap_nhat_bau_chon_va_chot(
     ung_vien_tot = max(nhom_dinh, key=hs["diem_bau_chon"].get) if nhom_dinh else max(
         hs["diem_bau_chon"], key=hs["diem_bau_chon"].get
     )
-    if hs["diem_bau_chon"][ung_vien_tot] >= nguong_diem_chot and ung_vien_tot in hs["anh_theo_bien"]:
+    if hs["diem_bau_chon"][ung_vien_tot] >= nguong_diem_chot and (not can_anh or ung_vien_tot in hs["anh_theo_bien"]):
         hs["bien_chot"] = ung_vien_tot
-        hs["ocr_tot_nhat"] = hs["anh_theo_bien"][ung_vien_tot][1]
+        hs["ocr_tot_nhat"] = hs["anh_theo_bien"][ung_vien_tot][1] if can_anh else ocr_max_map[ung_vien_tot]
     return ung_vien_tot
 
 
@@ -215,6 +217,8 @@ class BoTheoDoiVideoHUD:
         bat_chuan_hoa: bool = True,
         model_version: str = PHIEN_BAN_MO_HINH,
         ve_hud: bool = True,
+        bo_theo_doi=None,
+        imgsz: int = 640,
     ) -> dict:
         """Chạy theo dõi xe + đọc biển thích nghi mọi độ phân giải (144p → 4K) + tùy chọn bỏ vẽ HUD khi quét nhanh."""
         self.buoc_hien_tai += 1
@@ -233,88 +237,98 @@ class BoTheoDoiVideoHUD:
         # 1. Phát hiện & theo dõi phương tiện trên khung 1280px (tự hạ ngưỡng nhẹ nếu nguồn 144p..360p mờ)
         conf_xe_thuc = min(float(nguong_conf_xe), 0.22) if h_goc <= 360 else float(nguong_conf_xe)
         t0 = time.perf_counter()
-        kq_xe = mo_hinh_xe.track(
-            source=khung_hien,
+        tham_so_xe = dict(
             imgsz=640,
             conf=conf_xe_thuc,
             iou=0.5,
             classes=ds_ma_lop_xe,
             half=dung_fp16,
             device=thiet_bi,
-            persist=True,
-            tracker="bytetrack.yaml",
             verbose=False,
-        )[0]
+        )
+        luu_anh_hud = bo_theo_doi is None
+        if luu_anh_hud:
+            hop_xe = mo_hinh_xe.track(
+                source=khung_hien, persist=True, tracker="bytetrack.yaml", **tham_so_xe,
+            )[0].boxes
+            ds_hop_xe = (
+                zip(hop_xe.xyxy.cpu().numpy(), hop_xe.conf.cpu().numpy(),
+                    hop_xe.cls.cpu().numpy().astype(int), hop_xe.id.cpu().numpy().astype(int))
+                if hop_xe is not None and hop_xe.id is not None else ()
+            )
+        else:
+            hop_xe = mo_hinh_xe.predict(source=khung_hien, **tham_so_xe)[0].boxes
+            bo_theo_doi.update(hop_xe.cpu().numpy(), khung_hien)
+            # Giữ cả frame khởi tạo vết. ByteTrack thường chỉ xuất ID sau lần thấy thứ hai.
+            ds_hop_xe = [
+                (vet.xyxy, vet.score, int(vet.cls), vet.track_id)
+                for vet in bo_theo_doi.tracked_stracks if vet.frame_id == bo_theo_doi.frame_id
+            ]
         t_xe_ms = (time.perf_counter() - t0) * 1000.0
 
         ds_xe_frame: list[dict] = []
-        if kq_xe.boxes is not None and kq_xe.boxes.id is not None and len(kq_xe.boxes) > 0:
-            xyxy_all = kq_xe.boxes.xyxy.cpu().numpy()
-            confs_all = kq_xe.boxes.conf.cpu().numpy()
-            clss_all = kq_xe.boxes.cls.cpu().numpy().astype(int)
-            ids_all = kq_xe.boxes.id.cpu().numpy().astype(int)
-
-            for box, conf_xe, ma_lop, ma_id in zip(xyxy_all, confs_all, clss_all, ids_all):
-                xh1, yh1, xh2, yh2 = [float(v) for v in box]
-                if (xh2 - xh1) < 18 or (yh2 - yh1) < 18:
-                    continue
-                x1, y1 = int(xh1 * ty_le_nguoc), int(yh1 * ty_le_nguoc)
-                x2, y2 = int(xh2 * ty_le_nguoc), int(yh2 * ty_le_nguoc)
-                ten_loai = LOP_PHUONG_TIEN_COCO.get(int(ma_lop), "Xe")
-                hs = self.ho_so_xe.setdefault(
-                    int(ma_id),
-                    {
-                        "id": int(ma_id),
-                        "loai_xe": ten_loai,
-                        "diem_loai_xe": {},
-                        "diem_bau_chon": {},
-                        "anh_theo_bien": {},
-                        "bien_chot": "",
-                        "ocr_tot_nhat": 0.0,
-                        "lan_quet_cuoi": -99,
-                        "buoc_dau": self.buoc_hien_tai,
-                        "buoc_thay_cuoi": 0,
-                        "so_buoc_thay": 0,
-                        "dt_hien_max": 0,
-                        "tam_dau_norm": (0.0, 0.0),
-                        "tam_cuoi_norm": (0.0, 0.0),
-                        "anh_canh_loi_bytes": b"",
-                        "hop_xe_anh_loi": (0, 0, 0, 0),
-                        "hop_bien_anh_loi": None,
-                        "crop_bien_loi": None,
-                        "so_lan_quet_bien": 0,
-                        "det_bien_max": 0.0,
-                        "ly_do_loc_bien": {},
-                        "ocr_tho_tot_nhat": ("", 0.0, ""),
-                        "diem_tho_max": -1.0,
-                    },
-                )
-                hs["diem_loai_xe"][ten_loai] = hs["diem_loai_xe"].get(ten_loai, 0.0) + float(conf_xe)
-                hs["loai_xe"] = max(hs["diem_loai_xe"], key=hs["diem_loai_xe"].get)
-                hs["buoc_thay_cuoi"] = self.buoc_hien_tai
-                hs["so_buoc_thay"] += 1
-                box_hien = (int(xh1), int(yh1), int(xh2), int(yh2))
-                tam_norm_xe = (((xh1 + xh2) * 0.5) / max(1.0, float(self.chieu_rong_hien)), ((yh1 + yh2) * 0.5) / max(1.0, float(h_hien)))
-                if hs["so_buoc_thay"] == 1:
-                    hs["tam_dau_norm"] = tam_norm_xe
-                hs["tam_cuoi_norm"] = tam_norm_xe
-                dt_hien = max(1, (box_hien[2] - box_hien[0]) * (box_hien[3] - box_hien[1]))
-                if not hs["bien_chot"] and (not hs["anh_canh_loi_bytes"] or dt_hien > hs["dt_hien_max"] * 1.15):
-                    hs["dt_hien_max"] = max(hs["dt_hien_max"], dt_hien)
-                    ok_err, buf_err = cv2.imencode(".jpg", khung_hien, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-                    if ok_err:
-                        hs["anh_canh_loi_bytes"] = buf_err.tobytes()
-                        hs["hop_xe_anh_loi"] = box_hien
-                else:
-                    hs["dt_hien_max"] = max(hs["dt_hien_max"], dt_hien)
-                self.quy_dao.setdefault(int(ma_id), deque(maxlen=36)).append(((box_hien[0] + box_hien[2]) // 2, box_hien[3]))
-                ds_xe_frame.append({
+        for box, conf_xe, ma_lop, ma_id in ds_hop_xe:
+            xh1, yh1, xh2, yh2 = [float(v) for v in box]
+            if (xh2 - xh1) < 18 or (yh2 - yh1) < 18:
+                continue
+            x1, y1 = int(xh1 * ty_le_nguoc), int(yh1 * ty_le_nguoc)
+            x2, y2 = int(xh2 * ty_le_nguoc), int(yh2 * ty_le_nguoc)
+            ten_loai = LOP_PHUONG_TIEN_COCO.get(int(ma_lop), "Xe")
+            hs = self.ho_so_xe.setdefault(
+                int(ma_id),
+                {
                     "id": int(ma_id),
-                    "loai_xe": hs["loai_xe"],
-                    "conf_xe": float(conf_xe),
-                    "box_hien": box_hien,
-                    "box_goc": (max(0, x1), max(0, y1), min(w_goc, x2), min(h_goc, y2)),
-                })
+                    "loai_xe": ten_loai,
+                    "diem_loai_xe": {},
+                    "diem_bau_chon": {},
+                    "anh_theo_bien": {},
+                    "bien_chot": "",
+                    "ocr_tot_nhat": 0.0,
+                    "lan_quet_cuoi": -99,
+                    "buoc_dau": self.buoc_hien_tai,
+                    "buoc_thay_cuoi": 0,
+                    "so_buoc_thay": 0,
+                    "dt_hien_max": 0,
+                    "tam_dau_norm": (0.0, 0.0),
+                    "tam_cuoi_norm": (0.0, 0.0),
+                    "anh_canh_loi_bytes": b"",
+                    "hop_xe_anh_loi": (0, 0, 0, 0),
+                    "hop_bien_anh_loi": None,
+                    "crop_bien_loi": None,
+                    "so_lan_quet_bien": 0,
+                    "det_bien_max": 0.0,
+                    "ly_do_loc_bien": {},
+                    "ocr_tho_tot_nhat": ("", 0.0, ""),
+                    "diem_tho_max": -1.0,
+                },
+            )
+            hs["diem_loai_xe"][ten_loai] = hs["diem_loai_xe"].get(ten_loai, 0.0) + float(conf_xe)
+            hs["loai_xe"] = max(hs["diem_loai_xe"], key=hs["diem_loai_xe"].get)
+            hs["buoc_thay_cuoi"] = self.buoc_hien_tai
+            hs["so_buoc_thay"] += 1
+            box_hien = (int(xh1), int(yh1), int(xh2), int(yh2))
+            tam_norm_xe = (((xh1 + xh2) * 0.5) / max(1.0, float(self.chieu_rong_hien)), ((yh1 + yh2) * 0.5) / max(1.0, float(h_hien)))
+            if hs["so_buoc_thay"] == 1:
+                hs["tam_dau_norm"] = tam_norm_xe
+            hs["tam_cuoi_norm"] = tam_norm_xe
+            dt_hien = max(1, (box_hien[2] - box_hien[0]) * (box_hien[3] - box_hien[1]))
+            if luu_anh_hud and not hs["bien_chot"] and (not hs["anh_canh_loi_bytes"] or dt_hien > hs["dt_hien_max"] * 1.15):
+                hs["dt_hien_max"] = max(hs["dt_hien_max"], dt_hien)
+                ok_err, buf_err = cv2.imencode(".jpg", khung_hien, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+                if ok_err:
+                    hs["anh_canh_loi_bytes"] = buf_err.tobytes()
+                    hs["hop_xe_anh_loi"] = box_hien
+            else:
+                hs["dt_hien_max"] = max(hs["dt_hien_max"], dt_hien)
+            if luu_anh_hud:
+                self.quy_dao.setdefault(int(ma_id), deque(maxlen=36)).append(((box_hien[0] + box_hien[2]) // 2, box_hien[3]))
+            ds_xe_frame.append({
+                "id": int(ma_id),
+                "loai_xe": hs["loai_xe"],
+                "conf_xe": float(conf_xe),
+                "box_hien": box_hien,
+                "box_goc": (max(0, x1), max(0, y1), min(w_goc, x2), min(h_goc, y2)),
+            })
 
         # 2. Cắt crop xe ở độ phân giải gốc (tự phóng nét BICUBIC nếu video 144p..360p, thu gọn 768px nếu 4K)
         ds_crop_xe: list[np.ndarray] = []
@@ -349,12 +363,13 @@ class BoTheoDoiVideoHUD:
         # 3. Chạy Batch YOLO tìm biển số trên các vùng crop xe + Batch SVTR26 đọc chữ
         t1 = time.perf_counter()
         t_ocr_ms = 0.0
+        bien_doc_trong_frame = {}
         if ds_crop_xe:
             la_res_thap = h_goc <= 480
             conf_bien_predict = min(float(nguong_conf_bien), 0.18) if h_goc <= 360 else float(nguong_conf_bien)
             kq_bien_lo = mo_hinh_bien.predict(
                 source=ds_crop_xe,
-                imgsz=640,
+                imgsz=imgsz,
                 conf=conf_bien_predict,
                 iou=0.5,
                 half=dung_fp16_yolo(mo_hinh_bien, thiet_bi),
@@ -500,7 +515,7 @@ class BoTheoDoiVideoHUD:
                         hs["ly_do_loc_bien"]["Độ tin cậy Det biển thấp"] = hs["ly_do_loc_bien"].get("Độ tin cậy Det biển thấp", 0) + 1
                         continue
 
-                    if not hs["bien_chot"]:
+                    if luu_anh_hud and not hs["bien_chot"]:
                         diem_ut = _diem_uu_tien_ung_vien_loi(raw_text, trang_thai, float(ocr_conf))
                         if diem_ut >= hs["diem_tho_max"]:
                             hs["diem_tho_max"] = diem_ut
@@ -517,6 +532,14 @@ class BoTheoDoiVideoHUD:
                     if ocr_conf < nguong_ocr_min or trang_thai != "VALID" or ma_id in da_bau_chon_frame:
                         continue
                     da_bau_chon_frame.add(ma_id)
+                    bien_doc_trong_frame[ma_id] = text_chuan
+
+                    if not luu_anh_hud:
+                        _cap_nhat_bau_chon_va_chot(
+                            hs, text_chuan, float(ocr_conf), tam_norm_b, self.buoc_hien_tai,
+                            nguong_diem_chot, can_anh=False,
+                        )
+                        continue
 
                     # Chấm điểm trên ảnh gốc để ưu tiên giữ frame tự nhiên không chói; nén JPEG khung toàn cảnh để chạy video 30 phút cực nhẹ RAM
                     diem_quang_hoc, con_choi = _cham_diem_quang_hoc_crop(crop_bien, ocr_conf)
@@ -566,6 +589,8 @@ class BoTheoDoiVideoHUD:
             "tong_ms": round(tong_ms, 1),
             "so_xe_khung_hinh": len(ds_xe_frame),
             "tong_xe_da_chot_bien": so_xe_co_bien,
+            "id_xe_trong_frame": [xe["id"] for xe in ds_xe_frame],
+            "bien_doc_trong_frame": bien_doc_trong_frame,
         }
 
     def lay_danh_sach_chot_duy_nhat(self) -> list[dict]:
@@ -827,40 +852,89 @@ def _chuoi_chu_so_sach(chuoi: str) -> str:
     return "".join(ch for ch in chuoi.upper() if ch.isalnum())
 
 
-def doc_lo_video_da_luong(cap: cv2.VideoCapture, buoc_frame: int = 3, co_lo: int = 16, su_kien_dung: threading.Event | None = None):
-    """Luồng nền đọc trước lô frame bằng grab/retrieve (bỏ giải mã màu các frame nhảy cóc, chạy song song với GPU)."""
+def doc_lo_video_da_luong(
+    cap: cv2.VideoCapture, buoc_frame: int = 3, co_lo: int = 16,
+    su_kien_dung: threading.Event | None = None,
+    khoang_giay: tuple[int, int | None] | None = None,
+):
+    """Đọc trước từng lô. Khi lọc theo thời gian, kèm (chỉ số frame gốc, giây phát) với mỗi ảnh."""
     hang_doi: queue.Queue = queue.Queue(maxsize=3)
+    dung_doc = threading.Event()
+
+    def da_dung():
+        return dung_doc.is_set() or (su_kien_dung is not None and su_kien_dung.is_set())
+
+    def gui(muc):
+        while not da_dung():
+            try:
+                hang_doi.put(muc, timeout=0.1)
+                return
+            except queue.Full:
+                continue
 
     def _cong_nhan_doc():
         chi_so = 0
-        lo: list[np.ndarray] = []
+        lo = []
         try:
-            while cap.isOpened() and (su_kien_dung is None or not su_kien_dung.is_set()):
+            if khoang_giay is not None:
+                tu_giay, den_giay = khoang_giay
+                fps = cap.get(cv2.CAP_PROP_FPS)
+                pts_dau = None
+                giay_truoc = 0.0
+            while cap.isOpened() and not da_dung():
                 if not cap.grab():
                     break
                 chi_so += 1
                 if chi_so % buoc_frame != 0:
                     continue
+                if khoang_giay is not None:
+                    pts = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
+                    if pts_dau is None:
+                        pts_dau = pts if math.isfinite(pts) else 0.0
+                    giay = pts - pts_dau
+                    if not math.isfinite(giay) or (chi_so > 1 and (giay <= 0 or giay < giay_truoc)):
+                        if not math.isfinite(fps) or fps <= 0:
+                            raise ValueError("Không xác định được mốc phát của video.")
+                        giay = max(giay_truoc, (chi_so - 1) / fps)
+                    giay_truoc = giay
+                    if giay < tu_giay - 1e-9:
+                        continue
+                    if den_giay is not None and giay > den_giay + 1e-9:
+                        break
                 ok, frame = cap.retrieve()
                 if not ok or frame is None:
+                    if khoang_giay is not None:
+                        raise OSError(f"Không giải mã được frame {chi_so - 1}.")
                     break
-                lo.append(frame)
+                lo.append(frame if khoang_giay is None else ((chi_so - 1, giay), frame))
                 if len(lo) == co_lo:
-                    hang_doi.put((chi_so, lo))
+                    gui((chi_so, lo))
                     lo = []
-            if lo and (su_kien_dung is None or not su_kien_dung.is_set()):
-                hang_doi.put((chi_so, lo))
+            if khoang_giay is not None and chi_so == 0 and not da_dung():
+                raise OSError("Video không có frame đọc được.")
+            if lo:
+                gui((chi_so, lo))
+        except Exception as exc:
+            gui(exc)
         finally:
-            hang_doi.put(None)
+            gui(None)
 
     luong = threading.Thread(target=_cong_nhan_doc, daemon=True)
     luong.start()
-    while True:
-        muc = hang_doi.get()
-        if muc is None:
-            break
-        yield muc
-    luong.join(timeout=1.0)
+    try:
+        while not da_dung():
+            try:
+                muc = hang_doi.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if muc is None:
+                break
+            if isinstance(muc, Exception):
+                raise muc
+            yield muc
+    finally:
+        dung_doc.set()
+        luong.join()
 
 
 def _tuong_dong_bien_so(sach_a: str, sach_b: str) -> bool:
