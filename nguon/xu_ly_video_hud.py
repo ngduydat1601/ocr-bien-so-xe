@@ -175,9 +175,14 @@ def _chu_ky_khung(khung_bgr: np.ndarray) -> np.ndarray:
     return cv2.cvtColor(nho, cv2.COLOR_BGR2GRAY).astype(np.float32)
 
 
-def _xoa_vet_tracker(mo_hinh_xe: YOLO) -> bool:
+def _xoa_vet_tracker(mo_hinh_xe: YOLO, bo_theo_doi=None) -> bool:
     """Xóa mọi track đang theo dõi của ByteTrack nhưng GIỮ bộ đếm ID
     (tracker.reset() đánh số lại từ 1 sẽ trùng với hồ sơ #ID cũ)."""
+    if bo_theo_doi is not None:
+        bo_theo_doi.tracked_stracks = []
+        bo_theo_doi.lost_stracks = []
+        bo_theo_doi.removed_stracks = []
+        return True
     du_doan = getattr(mo_hinh_xe, "predictor", None)
     ds_tracker = getattr(du_doan, "trackers", None) or []
     for tracker in ds_tracker:
@@ -234,6 +239,8 @@ class BoTheoDoiVideoHUD:
             "anh_lan_cuoi_bytes": b"",
             "thoi_gian_thuc_dau": None,
             "thoi_gian_thuc_cuoi": None,
+            "frame_dau": None,
+            "frame_cuoi": None,
             "da_luu_stream": False,
             "hop_xe_anh_loi": (0, 0, 0, 0),
             "hop_bien_anh_loi": None,
@@ -306,7 +313,9 @@ class BoTheoDoiVideoHUD:
         if mo_hinh_xe is not None and getattr(mo_hinh_xe, "predictor", None) is not None:
             mo_hinh_xe.predictor = None
 
-    def _kiem_tra_dung_hinh(self, khung_goc_bgr: np.ndarray, mo_hinh_xe: YOLO, giay_moi_buoc: float) -> bool:
+    def _kiem_tra_dung_hinh(
+        self, khung_goc_bgr: np.ndarray, mo_hinh_xe: YOLO, giay_moi_buoc: float, bo_theo_doi=None
+    ) -> bool:
         """Theo dõi video đứng hình (frame lặp >= GIAY_DUNG_HINH_TOI_THIEU giây).
         - Trả về True nếu frame này nằm trong đoạn đứng hình => bỏ qua AI (không có thông tin mới).
         - Khi hình chạy lại bằng một bước nhảy cóc: xóa track ByteTrack để xe xuất hiện sau đó nhận #ID mới,
@@ -346,7 +355,7 @@ class BoTheoDoiVideoHUD:
         if self._buoc_sau_dung:
             nguong = NGUONG_NHAY_SAU_DUNG if self._buoc_sau_dung == 1 else NGUONG_NHAY_TRE_SAU_DUNG
             if sai_khac >= nguong:
-                if _xoa_vet_tracker(mo_hinh_xe):
+                if _xoa_vet_tracker(mo_hinh_xe, bo_theo_doi=bo_theo_doi):
                     self.so_lan_xoa_tracker += 1
                     if self._buoc_sau_dung > 1:
                         self.so_lan_xoa_tracker_tre += 1
@@ -368,6 +377,8 @@ class BoTheoDoiVideoHUD:
         model_version: str = PHIEN_BAN_MO_HINH,
         ve_hud: bool = True,
         giay_moi_buoc: float | None = None,
+        chi_so_frame: int | None = None,
+        bo_theo_doi=None,
     ) -> dict:
         """Chạy theo dõi xe + đọc biển thích nghi mọi độ phân giải (144p → 4K) + tùy chọn bỏ vẽ HUD khi quét nhanh.
         giay_moi_buoc = buoc_frame / fps (để đo độ dài đoạn video đứng hình); None => coi 1 bước ~ 0.133 s (15 FPS, nhảy 2)."""
@@ -408,7 +419,7 @@ class BoTheoDoiVideoHUD:
 
         # 0. Video đứng hình: bỏ qua AI trên frame lặp, giữ nguyên HUD; khi hình nhảy cóc lại thì xóa track cũ
         giay_buoc = giay_moi_buoc or (2.0 / 15.0)
-        if self._kiem_tra_dung_hinh(khung_goc_bgr, mo_hinh_xe, giay_buoc):
+        if self._kiem_tra_dung_hinh(khung_goc_bgr, mo_hinh_xe, giay_buoc, bo_theo_doi=bo_theo_doi):
             self.so_buoc_bo_qua_dung_hinh += 1
             ds_xe_cu = [x for x in self._ds_xe_frame_cuoi if x["id"] in self.ho_so_xe]
             return {
@@ -428,31 +439,52 @@ class BoTheoDoiVideoHUD:
         # 1. Phát hiện & theo dõi phương tiện (khi chạy ngầm đưa thẳng <= 640px vào track, không qua bước 1280px)
         conf_xe_thuc = min(float(nguong_conf_xe), 0.22) if h_goc <= 360 else float(nguong_conf_xe)
         t0 = time.perf_counter()
-        kq_xe = mo_hinh_xe.track(
-            source=khung_track,
+        tham_so_xe = dict(
             imgsz=640,
             conf=conf_xe_thuc,
             iou=0.5,
             classes=ds_ma_lop_xe,
             half=dung_fp16,
             device=thiet_bi,
-            persist=True,
-            tracker="bytetrack.yaml",
             verbose=False,
-        )[0]
+        )
+        if bo_theo_doi is None:
+            hop_xe = mo_hinh_xe.track(
+                source=khung_track,
+                persist=True,
+                tracker="bytetrack.yaml",
+                **tham_so_xe,
+            )[0].boxes
+            ds_hop_xe = (
+                list(zip(
+                    hop_xe.xyxy.cpu().numpy(),
+                    hop_xe.conf.cpu().numpy(),
+                    hop_xe.cls.cpu().numpy().astype(int),
+                    hop_xe.id.cpu().numpy().astype(int),
+                ))
+                if hop_xe is not None and hop_xe.id is not None and len(hop_xe) > 0
+                else []
+            )
+        else:
+            hop_xe = mo_hinh_xe.predict(source=khung_track, **tham_so_xe)[0].boxes
+            if hop_xe is not None and len(hop_xe) > 0:
+                bo_theo_doi.update(hop_xe.cpu().numpy(), khung_track)
+                ds_hop_xe = [
+                    (vet.xyxy, vet.score, int(vet.cls), vet.track_id)
+                    for vet in bo_theo_doi.tracked_stracks
+                    if vet.frame_id == bo_theo_doi.frame_id
+                ]
+            else:
+                ds_hop_xe = []
         t_xe_ms = (time.perf_counter() - t0) * 1000.0
 
         ds_xe_frame: list[dict] = []
-        if kq_xe.boxes is not None and kq_xe.boxes.id is not None and len(kq_xe.boxes) > 0:
-            xyxy_all = kq_xe.boxes.xyxy.cpu().numpy()
-            confs_all = kq_xe.boxes.conf.cpu().numpy()
-            clss_all = kq_xe.boxes.cls.cpu().numpy().astype(int)
-            ids_all = kq_xe.boxes.id.cpu().numpy().astype(int)
+        if ds_hop_xe:
             thoi_diem_hien_tai = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             ok_khung_sach, buf_khung_sach = cv2.imencode(".jpg", _lay_khung_hien(), [int(cv2.IMWRITE_JPEG_QUALITY), 85])
             bytes_khung_sach_frame = buf_khung_sach.tobytes() if ok_khung_sach else b""
 
-            for box, conf_xe, ma_lop, ma_id in zip(xyxy_all, confs_all, clss_all, ids_all):
+            for box, conf_xe, ma_lop, ma_id in ds_hop_xe:
                 xt1, yt1, xt2, yt2 = [float(v) for v in box]
                 xh1, yh1, xh2, yh2 = (
                     xt1 * ty_le_sang_hien,
@@ -474,6 +506,10 @@ class BoTheoDoiVideoHUD:
                 hs["loai_xe"] = max(hs["diem_loai_xe"], key=hs["diem_loai_xe"].get)
                 hs["buoc_thay_cuoi"] = self.buoc_hien_tai
                 hs["so_buoc_thay"] += 1
+                if chi_so_frame is not None:
+                    if hs.get("frame_dau") is None:
+                        hs["frame_dau"] = int(chi_so_frame)
+                    hs["frame_cuoi"] = int(chi_so_frame)
                 if bytes_khung_sach_frame:
                     if not hs["anh_lan_dau_bytes"]:
                         hs["anh_lan_dau_bytes"] = bytes_khung_sach_frame
@@ -816,8 +852,14 @@ class BoTheoDoiVideoHUD:
         so_lan = hs.get("so_lan_theo_bien", {}).get(bien) or max(1, int(round(hs["diem_bau_chon"][bien] / max(0.01, ocr_max))))
         fps_an_toan = max(1.0, float(fps or 30.0))
         bf = max(1, int(buoc_frame or 1))
-        first_sec = round((hs["buoc_dau"] * bf) / fps_an_toan, 2)
-        last_sec = round((hs["buoc_thay_cuoi"] * bf) / fps_an_toan, 2)
+        if hs.get("frame_dau") is not None and hs.get("frame_cuoi") is not None:
+            first_sec = round(hs["frame_dau"] / fps_an_toan, 2)
+            last_sec = round(hs["frame_cuoi"] / fps_an_toan, 2)
+            thoi_gian_hien = _dinh_dang_khoang_giay(hs["frame_dau"], hs["frame_cuoi"], 1, fps_an_toan)
+        else:
+            first_sec = round((hs["buoc_dau"] * bf) / fps_an_toan, 2)
+            last_sec = round((hs["buoc_thay_cuoi"] * bf) / fps_an_toan, 2)
+            thoi_gian_hien = _dinh_dang_khoang_giay(hs["buoc_dau"], hs["buoc_thay_cuoi"], bf, fps_an_toan)
         return {
             "ma_id": hs["id_track"],
             "nhan_id": hs["nhan"],
@@ -833,7 +875,7 @@ class BoTheoDoiVideoHUD:
             "anh_cuoi_bytes": hs.get("anh_lan_cuoi_bytes") or bytes_khung_sach,
             "first_seen_sec": first_sec,
             "last_seen_sec": last_sec,
-            "thoi_gian_hien": _dinh_dang_khoang_giay(hs["buoc_dau"], hs["buoc_thay_cuoi"], bf, fps_an_toan),
+            "thoi_gian_hien": thoi_gian_hien,
             "thoi_gian_thuc_dau": hs.get("thoi_gian_thuc_dau"),
             "thoi_gian_thuc_cuoi": hs.get("thoi_gian_thuc_cuoi"),
             "anh_crop": crop_luu,

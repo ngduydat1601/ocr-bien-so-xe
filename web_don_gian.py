@@ -5,6 +5,7 @@ Sử dụng mặc định cặp mô hình tối ưu nhất cho cả Ô tô & Xe 
 - Đọc ký tự OCR: svtr26_hon_hop.onnx (SVTR26-Tiny Đa năng Ô tô + Xe máy)
 """
 
+from itertools import product
 import re
 import sqlite3
 import sys
@@ -85,6 +86,9 @@ def _quet_mot_tap_anh_va_doi_chieu(
     so_dung_nhan = 0
     so_sai_ky_tu = 0
     so_bo_sot_co_nhan = 0
+    so_anh_loi = 0
+    so_anh_cat_san = 0
+    so_toan_canh_co_vung_bien = 0
     ds_ocr_conf = []
 
     t_bat_dau = time.perf_counter()
@@ -97,12 +101,17 @@ def _quet_mot_tap_anh_va_doi_chieu(
         for duong_dan_anh, kq in ket_qua_lo:
             da_xu_ly += 1
             tong_thoi_gian_ai_ms += kq["tong_ms"]
+            anh_cat_san = bool(kq.get("anh_cat_san", False))
+            so_anh_cat_san += int(anh_cat_san)
+            so_anh_loi += int(bool(kq.get("loi_anh", False)))
 
             nhan_ten_file = trich_nhan_tu_ten_file(duong_dan_anh.name)
             nhan_that, ma_ticket = tra_nhan_dap_an_anh(duong_dan_anh, bang_dap_an, nhan_ten_file)
 
             if kq["cac_ket_qua"]:
                 so_phat_hien += 1
+                if not anh_cat_san:
+                    so_toan_canh_co_vung_bien += 1
                 b0 = kq["cac_ket_qua"][0]
                 bien_doc = b0["text_chuan"]
                 bien_doc_sach = re.sub(r"[^A-Z0-9]", "", bien_doc.upper())
@@ -183,6 +192,9 @@ def _quet_mot_tap_anh_va_doi_chieu(
         "df_xuat": df_xuat,
         "tong_anh": len(bang_ket_qua),
         "so_phat_hien": so_phat_hien,
+        "so_anh_loi": so_anh_loi,
+        "so_anh_cat_san": so_anh_cat_san,
+        "so_toan_canh_co_vung_bien": so_toan_canh_co_vung_bien,
         "so_hop_le": so_hop_le,
         "so_co_nhan": so_co_nhan,
         "so_dung_nhan": so_dung_nhan,
@@ -220,16 +232,16 @@ st.title("🚘 Nhận diện Biển số Xe Việt Nam (YOLO + SVTR26)")
 
 
 @st.cache_resource
-def tai_yolo_cache(duong_dan: str, thiet_bi_chay: str):
+def tai_yolo_cache(duong_dan: str, thiet_bi_chay: str, kich_thuoc_anh: int = 640):
     import numpy as np
     mo_hinh = nap_mo_hinh_yolo(duong_dan)
     # Warmup trước kernel CUDA FP16 để lần bấm đầu tiên không bị trễ khởi tạo
-    nhap = [np.zeros((640, 640, 3), dtype=np.uint8) for _ in range(8)]
+    nhap = [np.zeros((kich_thuoc_anh, kich_thuoc_anh, 3), dtype=np.uint8) for _ in range(8)]
     mo_hinh.predict(
-        source=nhap, imgsz=640, conf=0.25, half=(thiet_bi_chay != "cpu"), batch=8, device=thiet_bi_chay, verbose=False
+        source=nhap, imgsz=kich_thuoc_anh, conf=0.25, half=(thiet_bi_chay != "cpu"), batch=8, device=thiet_bi_chay, verbose=False
     )
     mo_hinh.predict(
-        source=nhap[0], imgsz=640, conf=0.25, half=(thiet_bi_chay != "cpu"), device=thiet_bi_chay, verbose=False
+        source=nhap[0], imgsz=kich_thuoc_anh, conf=0.25, half=(thiet_bi_chay != "cpu"), device=thiet_bi_chay, verbose=False
     )
     return mo_hinh
 
@@ -262,6 +274,86 @@ def tai_yolo_phuong_tien_cache(duong_dan: str, thiet_bi_chay: str):
         verbose=False,
     )
     return mo_hinh
+
+
+def hien_thi_so_sanh_model(
+    ds_anh: list[Path],
+    bang_dap_an: dict | None,
+    duong_dap_an: str,
+    ds_file_detect: list[str],
+    ds_file_ocr: list[str],
+    ten_detect_mac_dinh: str,
+    ten_ocr_mac_dinh: str,
+    thiet_bi: str,
+    nguong_conf: float,
+    imgsz: int,
+    bat_chuan_hoa: bool,
+) -> None:
+    """Chạy đối chiếu nhiều cặp Detector + OCR trên cùng 1 tập ảnh ngay trên Web."""
+    ds_detect = st.multiselect("Detector cần so sánh", ds_file_detect, default=[ten_detect_mac_dinh])
+    ds_ocr = st.multiselect("OCR cần so sánh", ds_file_ocr, default=[ten_ocr_mac_dinh])
+    cac_cap = list(product(ds_detect, ds_ocr))
+    if not cac_cap:
+        st.info("Chọn ít nhất một detector và một OCR.")
+        return
+
+    st.caption(
+        f"{len(cac_cap):,} cặp × {len(ds_anh):,} ảnh · imgsz {imgsz} · "
+        f"ngưỡng YOLO {nguong_conf:.2f} · chuẩn hóa {'bật' if bat_chuan_hoa else 'tắt'}"
+    )
+    khoa = (tuple(ds_anh), duong_dap_an, tuple(cac_cap), thiet_bi, nguong_conf, imgsz, bat_chuan_hoa)
+    if st.button("⚖️ Chạy so sánh", type="primary"):
+        thanh_tien_do = st.progress(0.0)
+        bang_tong_hop = []
+        chi_tiet = {}
+        for i, (ten_detect, ten_ocr) in enumerate(cac_cap, 1):
+            cap_model = f"{ten_detect} + {ten_ocr}"
+            tien_to = f"Cặp {i}/{len(cac_cap)} · {cap_model} · "
+            thanh_tien_do.progress(0.0, text=f"{tien_to}Đang nạp model...")
+            dong = {"Detector": ten_detect, "OCR": ten_ocr}
+            try:
+                detector = tai_yolo_cache(str(THU_MUC_MO_HINH / ten_detect), thiet_bi, imgsz)
+                ocr = tai_svtr_cache(str(THU_MUC_MO_HINH / ten_ocr))
+                ocr_gpu = "CUDAExecutionProvider" in ocr[0].get_providers()
+                kq = _quet_mot_tap_anh_va_doi_chieu(
+                    "", ds_anh, bang_dap_an, detector, ocr,
+                    thiet_bi, nguong_conf, imgsz, bat_chuan_hoa, cap_model, thanh_tien_do,
+                    tien_to_tien_do=tien_to,
+                )
+            except Exception as exc:
+                dong["Trạng thái"] = f"Lỗi {type(exc).__name__}: {exc}"
+            else:
+                so_doc_duoc = kq["tong_anh"] - kq["so_anh_loi"]
+                so_toan_canh = so_doc_duoc - kq["so_anh_cat_san"]
+                so_co_nhan = kq["so_co_nhan"]
+                dong.update({
+                    "Ảnh toàn cảnh có kết quả": f"{kq['so_toan_canh_co_vung_bien']}/{so_toan_canh}" if so_toan_canh else None,
+                    "Ảnh cắt sẵn": kq["so_anh_cat_san"],
+                    "Lỗi đọc ảnh": kq["so_anh_loi"],
+                    "Ảnh khớp đáp án": f"{kq['so_dung_nhan']}/{so_co_nhan}" if so_co_nhan else None,
+                    "Khớp đáp án (%)": round(100 * kq["so_dung_nhan"] / so_co_nhan, 2) if so_co_nhan else None,
+                    "AI (ms/ảnh)": round(kq["tong_ai_ms"] / so_doc_duoc, 2) if so_doc_duoc else None,
+                    "Xử lý (giây)": round(kq["tong_thuc_s"], 2),
+                    "OCR chạy trên": "GPU" if ocr_gpu else "CPU",
+                    "Trạng thái": "Hoàn tất",
+                })
+                chi_tiet[cap_model] = kq["df_xuat"]
+            bang_tong_hop.append(dong)
+
+        thanh_tien_do.empty()
+        st.session_state["kq_so_sanh_model"] = (khoa, bang_tong_hop, chi_tiet)
+
+    ket_qua = st.session_state.get("kq_so_sanh_model")
+    if ket_qua and ket_qua[0] == khoa:
+        _, bang_tong_hop, chi_tiet = ket_qua
+        st.dataframe(pd.DataFrame(bang_tong_hop), use_container_width=True, hide_index=True)
+        if chi_tiet:
+            st.caption(
+                "Ảnh cắt sẵn đi thẳng vào OCR. Tỷ lệ khớp dùng các ảnh có đáp án từ bảng hoặc tên file. "
+                "Thời gian xử lý gồm đọc ảnh và suy luận sau khi nạp model."
+            )
+            cap_xem = st.selectbox("Chi tiết theo cặp model", list(chi_tiet))
+            st.dataframe(chi_tiet[cap_xem], use_container_width=True, hide_index=True)
 
 
 # ----------------- THANH CẤU HÌNH BÊN TRÁI -----------------
@@ -321,23 +413,23 @@ with st.sidebar:
     )
     nguong_conf_xe = st.slider("Ngưỡng tin cậy phát hiện xe:", 0.20, 0.85, 0.35, 0.05)
 
-# Kiểm tra và nạp model lên GPU
-if not duong_dan_detect_chon.exists() or not duong_dan_ocr_chon.exists():
-    st.error(f"Thiếu file model bắt buộc: `{duong_dan_detect_chon}` hoặc `{duong_dan_ocr_chon}`.")
-    st.stop()
-
-mo_hinh_yolo = tai_yolo_cache(str(duong_dan_detect_chon), thiet_bi)
-bo_svtr_onnx = tai_svtr_cache(str(duong_dan_ocr_chon))
-PHIEN_BAN_MO_HINH = f"{ten_detect_chon} + {ten_ocr_chon}"
-
-# ----------------- CHỌN ĐẦU VÀO: ẢNH, VIDEO/STREAM HOẶC TRA CỨU -----------------
+# ----------------- CHỌN ĐẦU VÀO: ẢNH, VIDEO/STREAM, TRA CỨU HOẶC SO SÁNH -----------------
 loai_vao = st.radio(
     "Chọn chế độ:",
-    ("🖼️ Ảnh", "🎬 Video / Stream", "🔍 Tra cứu BSX Video"),
+    ("🖼️ Ảnh", "🎬 Video / Stream", "🔍 Tra cứu BSX Video", "⚖️ So sánh model trên ảnh"),
     horizontal=True,
 )
+la_so_sanh_model = loai_vao == "⚖️ So sánh model trên ảnh"
 
-if loai_vao == "🖼️ Ảnh":
+if not la_so_sanh_model:
+    if not duong_dan_detect_chon.exists() or not duong_dan_ocr_chon.exists():
+        st.error(f"Thiếu file model bắt buộc: `{duong_dan_detect_chon}` hoặc `{duong_dan_ocr_chon}`.")
+        st.stop()
+    mo_hinh_yolo = tai_yolo_cache(str(duong_dan_detect_chon), thiet_bi)
+    bo_svtr_onnx = tai_svtr_cache(str(duong_dan_ocr_chon))
+    PHIEN_BAN_MO_HINH = f"{ten_detect_chon} + {ten_ocr_chon}"
+
+if loai_vao in ("🖼️ Ảnh", "⚖️ So sánh model trên ảnh"):
     tm_goi_y_50 = THU_MUC_GOC / "ảnh test" / "IMAGE_PLATE_TEST_OCR" / "50"
     duong_dan_mac_dinh = str(tm_goi_y_50 if tm_goi_y_50.exists() else (THU_MUC_GOC / "du_lieu" / "anh_mau"))
     duong_dan_nhap = st.text_input(
@@ -373,9 +465,18 @@ if loai_vao == "🖼️ Ảnh":
             bang_gt_don = doc_bang_dap_an(duong_gt_anh_nhap) if duong_gt_anh_nhap else None
 
             ten_file_xuat_anh = f"KetQua_Anh_{ten_nhan_xuat}"
-            st.caption(f"📂 Tìm thấy **{len(ds_anh_don):,}** ảnh")
+            if la_so_sanh_model:
+                if bang_gt_don:
+                    st.caption(f"Bảng đáp án: {bang_gt_don['ten_file_dap_an']} ({bang_gt_don['so_dong']:,} dòng)")
+                hien_thi_so_sanh_model(
+                    ds_anh_don, bang_gt_don, duong_gt_anh_nhap,
+                    ds_file_detect, ds_file_ocr, ten_detect_chon, ten_ocr_chon,
+                    thiet_bi, nguong_conf, imgsz, bat_chuan_hoa,
+                )
+            else:
+                st.caption(f"📂 Tìm thấy **{len(ds_anh_don):,}** ảnh")
 
-            if st.button(f"🚀 Chạy xử lý ({len(ds_anh_don):,} ảnh)", type="primary"):
+            if not la_so_sanh_model and st.button(f"🚀 Chạy xử lý ({len(ds_anh_don):,} ảnh)", type="primary"):
                 thanh_tien_do = st.progress(0.0, text=f"Đang bắt đầu xử lý {len(ds_anh_don):,} ảnh...")
                 kq_don = _quet_mot_tap_anh_va_doi_chieu(
                     ten_muc_hien=ten_nhan_xuat,
@@ -446,7 +547,7 @@ if loai_vao == "🖼️ Ảnh":
         else:
             st.warning(f"Không tìm thấy file ảnh hợp lệ nào trong `{duong_anh_goc}`.")
 
-        if "kq_thu_muc" in st.session_state:
+        if not la_so_sanh_model and "kq_thu_muc" in st.session_state:
             tk = st.session_state["kq_thu_muc"]
             tong_anh = max(1, tk["tong_anh"])
             tb_ms = tk["tong_ai_ms"] / tong_anh
@@ -917,6 +1018,7 @@ else:
                     model_version=PHIEN_BAN_MO_HINH,
                     ve_hud=can_ve_hud,
                     giay_moi_buoc=buoc_frame / max(1.0, float(ts_vid["fps"] or 30.0)),
+                    chi_so_frame=chi_so,
                 )
                 tong_ai_vid_ms += kq_v["tong_ms"]
 

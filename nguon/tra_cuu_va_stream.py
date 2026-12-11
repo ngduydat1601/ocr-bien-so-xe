@@ -1,14 +1,19 @@
 """Các luồng bổ sung cho Video: Quét hàng loạt nhiều Video, Luồng Stream RTSP/Camera và Tra cứu BSX."""
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, time as dt_time, timedelta
 from pathlib import Path
 import sqlite3
+import threading
 import time
 
 import cv2
 import pandas as pd
 import streamlit as st
 from ultralytics import YOLO
+from ultralytics.trackers.byte_tracker import BYTETracker
+from ultralytics.utils import IterableSimpleNamespace, YAML
+from ultralytics.utils.checks import check_yaml
 
 from luu_csdl import (
     THU_MUC_LUU_ANH,
@@ -22,6 +27,19 @@ from nguon.xu_ly_video_hud import BoTheoDoiVideoHUD
 
 
 DUOI_VIDEO_HOP_LE = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
+
+
+class MoHinhKhoaSongSong:
+    """Bảo vệ predictor YOLO dùng chung khi chạy tối đa 2 luồng quét video song song."""
+
+    def __init__(self, mo_hinh):
+        self._mo_hinh = mo_hinh
+        self.ckpt_path = getattr(mo_hinh, "ckpt_path", None)
+        self._khoa = threading.Lock()
+
+    def predict(self, **tham_so):
+        with self._khoa:
+            return self._mo_hinh.predict(**tham_so)
 
 
 def dinh_dang_giay_mmss(giay: float | None) -> str:
@@ -107,6 +125,9 @@ def quet_va_luu_mot_video_hud(
     buoc_frame: int,
     bat_chuan_hoa: bool,
     phien_ban_mo_hinh: str,
+    bo_theo_doi=None,
+    bao_tien_do=None,
+    khoa_csdl=None,
 ) -> dict:
     """Chạy đồng bộ ngầm 2 tầng `BoTheoDoiVideoHUD` trên 1 file video và lưu kết quả vào SQLite."""
     fps, so_frame, thoi_luong_s = _doc_thong_so_video_co_ban(str(duong_dan_video))
@@ -114,36 +135,46 @@ def quet_va_luu_mot_video_hud(
 
     cap = cv2.VideoCapture(str(duong_dan_video))
     bo_hud = BoTheoDoiVideoHUD(chieu_rong_hien=1280, chieu_rong_hud=300, so_the_hud=4)
-    bo_hud.dat_lai(mo_hinh_xe)
+    bo_hud.dat_lai(None if bo_theo_doi is not None else mo_hinh_xe)
 
     chi_so = 0
     t_bd = time.perf_counter()
-    while cap.isOpened():
-        if not cap.grab():
-            break
-        chi_so += 1
-        if chi_so % buoc_frame != 0:
-            continue
-        ok, frame = cap.retrieve()
-        if not ok or frame is None:
-            break
-        bo_hud.xu_ly_khung_video(
-            frame,
-            mo_hinh_xe=mo_hinh_xe,
-            mo_hinh_bien=mo_hinh_bien,
-            bo_svtr_onnx=bo_svtr_onnx,
-            thiet_bi=thiet_bi,
-            ds_ma_lop_xe=ds_ma_lop_xe,
-            nguong_conf_xe=nguong_conf_xe,
-            nguong_conf_bien=nguong_conf_bien,
-            bat_chuan_hoa=bat_chuan_hoa,
-            model_version=phien_ban_mo_hinh,
-            ve_hud=False,
-            giay_moi_buoc=buoc_frame / max(1.0, float(fps or 30.0)),
-        )
-    cap.release()
+    try:
+        if bao_tien_do is not None:
+            bao_tien_do(0, so_frame, 0)
+        while cap.isOpened():
+            if not cap.grab():
+                break
+            chi_so += 1
+            if chi_so % buoc_frame != 0:
+                continue
+            ok, frame = cap.retrieve()
+            if not ok or frame is None:
+                break
+            kq_v = bo_hud.xu_ly_khung_video(
+                frame,
+                mo_hinh_xe=mo_hinh_xe,
+                mo_hinh_bien=mo_hinh_bien,
+                bo_svtr_onnx=bo_svtr_onnx,
+                thiet_bi=thiet_bi,
+                ds_ma_lop_xe=ds_ma_lop_xe,
+                nguong_conf_xe=nguong_conf_xe,
+                nguong_conf_bien=nguong_conf_bien,
+                bat_chuan_hoa=bat_chuan_hoa,
+                model_version=phien_ban_mo_hinh,
+                ve_hud=False,
+                giay_moi_buoc=buoc_frame / max(1.0, float(fps or 30.0)),
+                chi_so_frame=chi_so,
+                bo_theo_doi=bo_theo_doi,
+            )
+            if bao_tien_do is not None and (bo_hud.buoc_hien_tai == 1 or bo_hud.buoc_hien_tai % 20 == 0):
+                bao_tien_do(chi_so, so_frame, kq_v["tong_xe_da_chot_bien"])
+    finally:
+        cap.release()
 
     ds_chot = bo_hud.lay_danh_sach_chot_duy_nhat(buoc_frame=buoc_frame, fps=fps)
+    if bao_tien_do is not None:
+        bao_tien_do(so_frame if so_frame > 0 else chi_so, so_frame, len(ds_chot))
     lo_luu = chuan_bi_ban_ghi_luu_video(
         ds_chot,
         source_type="video",
@@ -151,7 +182,14 @@ def quet_va_luu_mot_video_hud(
         video_path=str(duong_dan_video),
         thoi_gian_bat_dau_video=creation_time,
     )
-    ds_id = luu_nhieu_ket_qua_bien_so(lo_luu) if lo_luu else []
+    if lo_luu:
+        if khoa_csdl is not None:
+            with khoa_csdl:
+                ds_id = luu_nhieu_ket_qua_bien_so(lo_luu)
+        else:
+            ds_id = luu_nhieu_ket_qua_bien_so(lo_luu)
+    else:
+        ds_id = []
     return {
         "ten_video": duong_dan_video.name,
         "so_xe_chot": len(ds_chot),
@@ -243,27 +281,159 @@ def hien_thi_che_do_thu_muc_video(
 
     if st.button(f"🚀 Quét & Lưu {len(ds_can_quet)} video vào CSDL", type="primary", disabled=(len(ds_can_quet) == 0)):
         thanh = st.progress(0.0, text="Đang chuẩn bị quét tập video...")
+        khung_trang_thai = st.empty()
+        khoa_tien_do = threading.Lock()
+        khoa_csdl = threading.Lock()
+        tien_do_video: dict[str, dict] = {
+            p_vid.name: {
+                "trang_thai": "Chờ quét",
+                "da_doc": 0,
+                "tong_frame": _doc_thong_so_video_co_ban(str(p_vid))[1],
+                "so_xe_chot": 0,
+                "thoi_gian_s": None,
+            }
+            for p_vid in ds_can_quet
+        }
         ket_qua_tong = []
-        for idx, p_vid in enumerate(ds_can_quet, 1):
-            thanh.progress((idx - 1) / max(1, len(ds_can_quet)), text=f"Đang quét ({idx}/{len(ds_can_quet)}): {p_vid.name}...")
-            kq = quet_va_luu_mot_video_hud(
-                p_vid,
-                mo_hinh_xe=mo_hinh_xe,
-                mo_hinh_bien=mo_hinh_bien,
-                bo_svtr_onnx=bo_svtr_onnx,
-                thiet_bi=thiet_bi,
-                ds_ma_lop_xe=ds_ma_lop_xe,
-                nguong_conf_xe=nguong_conf_xe,
-                nguong_conf_bien=nguong_conf_bien,
-                buoc_frame=buoc_frame,
-                bat_chuan_hoa=bat_chuan_hoa,
-                phien_ban_mo_hinh=phien_ban_mo_hinh,
+        ds_loi_video = []
+
+        def _cap_nhat_bang_trang_thai() -> None:
+            with khoa_tien_do:
+                ban_sao = {k: v.copy() for k, v in tien_do_video.items()}
+            so_vid = max(1, len(ds_can_quet))
+            tong_ti_le = 0.0
+            so_xong = 0
+            cac_dong = []
+            for p_vid in ds_can_quet:
+                tt = ban_sao[p_vid.name]
+                da_doc = tt["da_doc"]
+                tong_f = tt["tong_frame"]
+                if tt["trang_thai"].startswith("✅") or tt["trang_thai"].startswith("❌"):
+                    ti_le = 1.0
+                    so_xong += 1
+                elif tong_f > 0:
+                    ti_le = min(0.99, da_doc / float(tong_f))
+                else:
+                    ti_le = 0.0
+                tong_ti_le += ti_le
+                ti_le_pct = round(ti_le * 100.0, 1)
+                chuoi_tien_do = (
+                    f"{da_doc:,}/{tong_f:,} frame ({ti_le_pct:.1f}%)"
+                    if tong_f > 0
+                    else f"{da_doc:,} frame"
+                )
+                cac_dong.append({
+                    "Tên video": p_vid.name,
+                    "Trạng thái": tt["trang_thai"],
+                    "Tiến độ": chuoi_tien_do,
+                    "Xe đã chốt": tt["so_xe_chot"],
+                    "Thời gian (s)": tt["thoi_gian_s"] if tt["thoi_gian_s"] is not None else "—",
+                })
+            ti_le_chung = min(1.0, tong_ti_le / float(so_vid))
+            che_do_nhan = "song song 2 luồng" if len(ds_can_quet) >= 2 else "1 luồng"
+            thanh.progress(
+                ti_le_chung,
+                text=f"Đang quét {che_do_nhan} · Hoàn tất {so_xong}/{len(ds_can_quet)} video · Tổng tiến độ {ti_le_chung * 100:.1f}%",
             )
-            ket_qua_tong.append(kq)
+            khung_trang_thai.dataframe(pd.DataFrame(cac_dong), hide_index=True)
+
+        if len(ds_can_quet) >= 2:
+            mo_hinh_xe_khoa = MoHinhKhoaSongSong(mo_hinh_xe)
+            mo_hinh_bien_khoa = MoHinhKhoaSongSong(mo_hinh_bien)
+            duong_dan_bt = check_yaml("bytetrack.yaml")
+
+            def _chay_mot_video(p_vid: Path) -> dict:
+                cau_hinh_bt = IterableSimpleNamespace(**YAML.load(duong_dan_bt))
+                bo_bt_rieng = BYTETracker(cau_hinh_bt)
+
+                def _bao_tien_do(da_doc: int, tong_f: int, so_chot: int) -> None:
+                    with khoa_tien_do:
+                        muc = tien_do_video[p_vid.name]
+                        muc["trang_thai"] = "🔄 Đang quét"
+                        muc["da_doc"] = da_doc
+                        if tong_f > 0:
+                            muc["tong_frame"] = tong_f
+                        muc["so_xe_chot"] = so_chot
+
+                kq = quet_va_luu_mot_video_hud(
+                    p_vid,
+                    mo_hinh_xe=mo_hinh_xe_khoa,
+                    mo_hinh_bien=mo_hinh_bien_khoa,
+                    bo_svtr_onnx=bo_svtr_onnx,
+                    thiet_bi=thiet_bi,
+                    ds_ma_lop_xe=ds_ma_lop_xe,
+                    nguong_conf_xe=nguong_conf_xe,
+                    nguong_conf_bien=nguong_conf_bien,
+                    buoc_frame=buoc_frame,
+                    bat_chuan_hoa=bat_chuan_hoa,
+                    phien_ban_mo_hinh=phien_ban_mo_hinh,
+                    bo_theo_doi=bo_bt_rieng,
+                    bao_tien_do=_bao_tien_do,
+                    khoa_csdl=khoa_csdl,
+                )
+                with khoa_tien_do:
+                    muc = tien_do_video[p_vid.name]
+                    muc["trang_thai"] = "✅ Hoàn tất"
+                    muc["so_xe_chot"] = kq["so_xe_chot"]
+                    muc["thoi_gian_s"] = kq["thoi_gian_s"]
+                return kq
+
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="quet-video-csdl") as pool:
+                ds_tac_vu = {pool.submit(_chay_mot_video, p_vid): p_vid for p_vid in ds_can_quet}
+                while True:
+                    _cap_nhat_bang_trang_thai()
+                    if all(f.done() for f in ds_tac_vu):
+                        break
+                    time.sleep(0.5)
+
+                for tac_vu, p_vid in ds_tac_vu.items():
+                    try:
+                        ket_qua_tong.append(tac_vu.result())
+                    except Exception as exc:
+                        with khoa_tien_do:
+                            tien_do_video[p_vid.name]["trang_thai"] = f"❌ Lỗi: {exc}"
+                        ds_loi_video.append((p_vid.name, str(exc)))
+        else:
+            p_vid = ds_can_quet[0]
+
+            def _bao_tien_do_don(da_doc: int, tong_f: int, so_chot: int) -> None:
+                with khoa_tien_do:
+                    muc = tien_do_video[p_vid.name]
+                    muc["trang_thai"] = "🔄 Đang quét"
+                    muc["da_doc"] = da_doc
+                    if tong_f > 0:
+                        muc["tong_frame"] = tong_f
+                    muc["so_xe_chot"] = so_chot
+                _cap_nhat_bang_trang_thai()
+
+            try:
+                kq = quet_va_luu_mot_video_hud(
+                    p_vid,
+                    mo_hinh_xe=mo_hinh_xe,
+                    mo_hinh_bien=mo_hinh_bien,
+                    bo_svtr_onnx=bo_svtr_onnx,
+                    thiet_bi=thiet_bi,
+                    ds_ma_lop_xe=ds_ma_lop_xe,
+                    nguong_conf_xe=nguong_conf_xe,
+                    nguong_conf_bien=nguong_conf_bien,
+                    buoc_frame=buoc_frame,
+                    bat_chuan_hoa=bat_chuan_hoa,
+                    phien_ban_mo_hinh=phien_ban_mo_hinh,
+                    bao_tien_do=_bao_tien_do_don,
+                    khoa_csdl=khoa_csdl,
+                )
+                ket_qua_tong.append(kq)
+            except Exception as exc:
+                ds_loi_video.append((p_vid.name, str(exc)))
+
         thanh.empty()
+        khung_trang_thai.empty()
         tong_xe = sum(k["so_da_luu"] for k in ket_qua_tong)
-        st.success(f"✅ Đã quét xong **{len(ket_qua_tong)}** video và lưu **{tong_xe}** lượt xe (kèm ảnh lần đầu & lần cuối) vào CSDL!")
-        st.dataframe(pd.DataFrame(ket_qua_tong), use_container_width=True, hide_index=True)
+        if ket_qua_tong:
+            st.success(f"✅ Đã quét xong **{len(ket_qua_tong)}** video và lưu **{tong_xe}** lượt xe (kèm ảnh lần đầu & lần cuối) vào CSDL!")
+            st.dataframe(pd.DataFrame(ket_qua_tong), use_container_width=True, hide_index=True)
+        for ten_v, err_v in ds_loi_video:
+            st.error(f"Lỗi khi quét video `{ten_v}`: {err_v}")
 
 
 def hien_thi_che_do_stream_rtsp(

@@ -290,6 +290,7 @@ def xu_ly_danh_sach_anh_nhanh(
                     duong_dan,
                     {
                         "cac_ket_qua": cac_ket_qua,
+                        "anh_cat_san": _la_anh_cat_san_bien_so(h_lo, w_lo),
                         "yolo_ms": round(yolo_moi_anh_ms, 1),
                         "ocr_ms": round(t_ocr_ms, 1),
                         "tong_ms": round(yolo_moi_anh_ms + t_ocr_ms, 1),
