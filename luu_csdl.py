@@ -75,6 +75,19 @@ def _ket_noi_csdl() -> sqlite3.Connection:
                 CREATE INDEX IF NOT EXISTS idx_video_plate
                 ON lich_su_bien_so (video_name, plate_normalized)
             """)
+            # Trạng thái quét thư mục: quet_xong_luc NULL = đang quét hoặc quét dở (các dòng có id > id_bat_dau là dòng dở)
+            ket_noi.execute("""
+                CREATE TABLE IF NOT EXISTS video_da_quet (
+                    video_path TEXT PRIMARY KEY,
+                    video_name TEXT,
+                    kich_thuoc INTEGER,
+                    thoi_gian_sua REAL,
+                    so_luot INTEGER,
+                    id_bat_dau INTEGER,
+                    bat_dau_luc TEXT,
+                    quet_xong_luc TEXT
+                )
+            """)
         return ket_noi
     except Exception:
         ket_noi.close()
@@ -308,12 +321,58 @@ def luu_nhieu_ket_qua_bien_so(
 
 
 def lay_danh_sach_video_da_luu() -> set[str]:
-    """Trả về tập tên/đường dẫn video đã từng được quét và lưu trong CSDL."""
+    """Trả về tập đường dẫn video coi như đã quét xong: đã đánh dấu quét xong (kể cả video không có lượt nào),
+    hoặc có dòng trong CSDL mà quét thư mục chưa từng bắt đầu (dòng lưu từ web, dữ liệu trước khi có bảng video_da_quet).
+    Video quét dở (bắt đầu mà chưa xong) không có trong tập này, nên được quét lại."""
     with closing(_ket_noi_csdl()) as ket_noi:
         rows = ket_noi.execute(
             "SELECT DISTINCT video_path FROM lich_su_bien_so WHERE video_path IS NOT NULL"
         ).fetchall()
-    return {str(r[0]) for r in rows if r[0]}
+        trang_thai = dict(ket_noi.execute("SELECT video_path, quet_xong_luc FROM video_da_quet").fetchall())
+    co_dong = {str(r[0]) for r in rows if r[0]}
+    return {p for p in co_dong if p not in trang_thai} | {p for p, xong in trang_thai.items() if xong}
+
+
+def bat_dau_quet_video(duong_dan_video: str | Path) -> int:
+    """Gọi trước khi quét thư mục một video. Nếu lần trước video này quét dở thì xóa các dòng dở (và ảnh của chúng),
+    rồi đánh dấu đang quét. Trả về số dòng dở đã xóa."""
+    duong_dan = str(duong_dan_video)
+    with closing(_ket_noi_csdl()) as ket_noi, ket_noi:
+        cu = ket_noi.execute(
+            "SELECT id_bat_dau FROM video_da_quet WHERE video_path = ? AND quet_xong_luc IS NULL", (duong_dan,)
+        ).fetchone()
+        ds_anh = []
+        if cu is not None:
+            dong_do = ket_noi.execute(
+                "SELECT image_full_path, image_crop_path, image_first_path, image_last_path FROM lich_su_bien_so "
+                "WHERE video_path = ? AND id > ?",
+                (duong_dan, cu[0]),
+            ).fetchall()
+            ds_anh = [p for dong in dong_do for p in dong if p]
+            ket_noi.execute("DELETE FROM lich_su_bien_so WHERE video_path = ? AND id > ?", (duong_dan, cu[0]))
+        id_bat_dau = ket_noi.execute("SELECT COALESCE(MAX(id), 0) FROM lich_su_bien_so").fetchone()[0]
+        ket_noi.execute(
+            "INSERT OR REPLACE INTO video_da_quet (video_path, video_name, id_bat_dau, bat_dau_luc) VALUES (?, ?, ?, ?)",
+            (duong_dan, Path(duong_dan).name, id_bat_dau, datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+        )
+    for p in ds_anh:  # xóa ảnh sau khi giao dịch xóa dòng đã ghi xong
+        (THU_MUC_LUU_ANH / p).unlink(missing_ok=True)
+    return len(dong_do) if cu is not None else 0
+
+
+def danh_dau_video_quet_xong(duong_dan_video: str | Path, so_luot: int) -> None:
+    """Gọi sau khi đã ghi hết lượt của video: video này sẽ được bỏ qua ở lần quét sau."""
+    tep = Path(duong_dan_video)
+    try:
+        thong_tin = tep.stat()
+        kich_thuoc, thoi_gian_sua = int(thong_tin.st_size), float(thong_tin.st_mtime)
+    except OSError:
+        kich_thuoc = thoi_gian_sua = None
+    with closing(_ket_noi_csdl()) as ket_noi, ket_noi:
+        ket_noi.execute(
+            "UPDATE video_da_quet SET kich_thuoc = ?, thoi_gian_sua = ?, so_luot = ?, quet_xong_luc = ? WHERE video_path = ?",
+            (kich_thuoc, thoi_gian_sua, int(so_luot), datetime.now().strftime("%Y-%m-%d %H:%M:%S"), str(duong_dan_video)),
+        )
 
 
 def _khoang_cach_levenshtein_toi_da_1(a: str, b: str) -> bool:

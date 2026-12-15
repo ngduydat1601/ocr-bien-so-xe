@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, time as dt_time, timedelta
+import math
 from pathlib import Path
 import sqlite3
 import threading
@@ -17,13 +18,16 @@ from ultralytics.utils.checks import check_yaml
 
 from luu_csdl import (
     THU_MUC_LUU_ANH,
+    bat_dau_quet_video,
+    danh_dau_video_quet_xong,
     doc_creation_time_video,
     lay_danh_sach_video_da_luu,
     luu_nhieu_ket_qua_bien_so,
     tim_kiem_bien_so_trong_video,
 )
+from nguon.cau_hinh import GIAY_CHU_KY_GHI_DAN, SO_LAN_BYTETRACK_GIU_VET
 from nguon.tien_xu_ly import doc_anh_tu_bytes
-from nguon.xu_ly_video_hud import BoTheoDoiVideoHUD
+from nguon.xu_ly_video_hud import BoTheoDoiVideoHUD, gop_luot_cung_bien, tach_luot_ghi_duoc
 
 
 DUOI_VIDEO_HOP_LE = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
@@ -128,10 +132,45 @@ def quet_va_luu_mot_video_hud(
     bo_theo_doi=None,
     bao_tien_do=None,
     khoa_csdl=None,
+    ghi_dan: bool = True,
 ) -> dict:
-    """Chạy đồng bộ ngầm 2 tầng `BoTheoDoiVideoHUD` trên 1 file video và lưu kết quả vào SQLite."""
+    """Chạy đồng bộ ngầm 2 tầng `BoTheoDoiVideoHUD` trên 1 file video và lưu kết quả vào SQLite.
+    ghi_dan=True: định kỳ lấy xe đã rời khung ra khỏi RAM và ghi các lượt không còn gộp được (RAM không tăng theo độ dài video);
+    False: giữ mọi hồ sơ đến hết video rồi ghi một lần (cách cũ, để so sánh)."""
     fps, so_frame, thoi_luong_s = _doc_thong_so_video_co_ban(str(duong_dan_video))
     creation_time = doc_creation_time_video(duong_dan_video)
+    giay_moi_buoc = buoc_frame / max(1.0, float(fps or 30.0))
+    # Chờ quá lúc ByteTrack bỏ vết bị mất (cộng thêm ~1 giây) rồi mới lấy hồ sơ ra, để xe được tìm lại cùng ID không thành hồ sơ mới
+    nguong_lan_vang = SO_LAN_BYTETRACK_GIU_VET + math.ceil(1.0 / giay_moi_buoc)
+    buoc_chu_ky = max(1, int(round(GIAY_CHU_KY_GHI_DAN / giay_moi_buoc)))
+    hang_cho: list[dict] = []
+    ds_id: list[int] = []
+    so_luot_da_ghi = 0
+
+    def _ghi(ds_muc: list[dict]) -> None:
+        nonlocal so_luot_da_ghi
+        lo_luu = chuan_bi_ban_ghi_luu_video(
+            ds_muc,
+            source_type="video",
+            video_name=duong_dan_video.name,
+            video_path=str(duong_dan_video),
+            thoi_gian_bat_dau_video=creation_time,
+        )
+        so_luot_da_ghi += len(ds_muc)
+        if not lo_luu:
+            return
+        if khoa_csdl is not None:
+            with khoa_csdl:
+                ds_id.extend(luu_nhieu_ket_qua_bien_so(lo_luu))
+        else:
+            ds_id.extend(luu_nhieu_ket_qua_bien_so(lo_luu))
+
+    # Video quét dở lần trước: xóa dòng dở rồi quét lại; đánh dấu đang quét (xong mới đánh dấu quét xong)
+    if khoa_csdl is not None:
+        with khoa_csdl:
+            bat_dau_quet_video(duong_dan_video)
+    else:
+        bat_dau_quet_video(duong_dan_video)
 
     cap = cv2.VideoCapture(str(duong_dan_video))
     bo_hud = BoTheoDoiVideoHUD(chieu_rong_hien=1280, chieu_rong_hud=300, so_the_hud=4)
@@ -163,36 +202,38 @@ def quet_va_luu_mot_video_hud(
                 bat_chuan_hoa=bat_chuan_hoa,
                 model_version=phien_ban_mo_hinh,
                 ve_hud=False,
-                giay_moi_buoc=buoc_frame / max(1.0, float(fps or 30.0)),
+                giay_moi_buoc=giay_moi_buoc,
                 chi_so_frame=chi_so,
                 bo_theo_doi=bo_theo_doi,
             )
+            if ghi_dan and bo_hud.buoc_hien_tai % buoc_chu_ky == 0:
+                hang_cho += bo_hud.thu_hoach_xe_roi_khung(nguong_buoc_vang=nguong_lan_vang, buoc_frame=buoc_frame, fps=fps)
+                # Ghi lượt đã khuất quá ngưỡng gộp tính đến giây hiện tại, không chờ xe còn trong khung: xe nằm lì không chặn được hàng chờ
+                # (đổi lại, hiếm khi một xe quay lại cùng biển sát mốc ngưỡng gộp thành 2 dòng thay vì 1)
+                ds_ghi, hang_cho = tach_luot_ghi_duoc(hang_cho, round(chi_so / max(1.0, float(fps or 30.0)), 2))
+                if ds_ghi:
+                    _ghi(ds_ghi)
             if bao_tien_do is not None and (bo_hud.buoc_hien_tai == 1 or bo_hud.buoc_hien_tai % 20 == 0):
-                bao_tien_do(chi_so, so_frame, kq_v["tong_xe_da_chot_bien"])
+                bao_tien_do(chi_so, so_frame, so_luot_da_ghi + len(hang_cho) + kq_v["tong_xe_da_chot_bien"])
     finally:
         cap.release()
 
-    ds_chot = bo_hud.lay_danh_sach_chot_duy_nhat(buoc_frame=buoc_frame, fps=fps)
-    if bao_tien_do is not None:
-        bao_tien_do(so_frame if so_frame > 0 else chi_so, so_frame, len(ds_chot))
-    lo_luu = chuan_bi_ban_ghi_luu_video(
-        ds_chot,
-        source_type="video",
-        video_name=duong_dan_video.name,
-        video_path=str(duong_dan_video),
-        thoi_gian_bat_dau_video=creation_time,
-    )
-    if lo_luu:
-        if khoa_csdl is not None:
-            with khoa_csdl:
-                ds_id = luu_nhieu_ket_qua_bien_so(lo_luu)
-        else:
-            ds_id = luu_nhieu_ket_qua_bien_so(lo_luu)
+    if ghi_dan:
+        hang_cho += bo_hud.thu_hoach_xe_roi_khung(buoc_frame=buoc_frame, fps=fps, cho_phep_tat_ca=True)
+        ds_cuoi = gop_luot_cung_bien(hang_cho)
     else:
-        ds_id = []
+        ds_cuoi = bo_hud.lay_danh_sach_chot_duy_nhat(buoc_frame=buoc_frame, fps=fps)
+    _ghi(ds_cuoi)
+    if khoa_csdl is not None:
+        with khoa_csdl:
+            danh_dau_video_quet_xong(duong_dan_video, so_luot_da_ghi)
+    else:
+        danh_dau_video_quet_xong(duong_dan_video, so_luot_da_ghi)
+    if bao_tien_do is not None:
+        bao_tien_do(so_frame if so_frame > 0 else chi_so, so_frame, so_luot_da_ghi)
     return {
         "ten_video": duong_dan_video.name,
-        "so_xe_chot": len(ds_chot),
+        "so_xe_chot": so_luot_da_ghi,
         "so_da_luu": len(ds_id),
         "thoi_gian_s": round(time.perf_counter() - t_bd, 2),
         "co_metadata": creation_time is not None,

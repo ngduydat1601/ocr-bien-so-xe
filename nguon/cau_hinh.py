@@ -66,6 +66,12 @@ GOP_VET_LECH_KHAC_XE = 3     # chuỗi mới lệch >= 3 ký tự so với chu�
 GOP_VET_SO_LAN_MANH = 3      # vết được coi là "mạnh" khi chuỗi chính đã đọc >= 3 lần
 GOP_VET_CONF_TACH = 0.90     # chỉ tách khi lần đọc mới đủ tự tin
 
+# Tách lượt cùng biển (Video HUD): hai lượt cùng biển cách nhau (khoảng không thấy xe) không quá số giây này thì gộp làm một
+GIAY_GOP_LUOT = 600.0
+# Thu hoạch dần khi quét thư mục (Video HUD): ByteTrack bỏ vết bị mất sau số lần cập nhật này (track_buffer của bytetrack.yaml)
+SO_LAN_BYTETRACK_GIU_VET = 30
+GIAY_CHU_KY_GHI_DAN = 60.0  # mỗi chừng này giây video: lấy xe đã rời khung ra khỏi RAM và ghi các lượt không còn gộp được
+
 # Phát hiện video đứng hình (luồng ghi / stream bị treo, lặp lại 1 frame nhiều giây rồi nhảy cóc)
 NGUONG_FRAME_LAP = 0.10        # sai khác TB (ảnh xám 160x80) dưới mức này => frame lặp
 NGUONG_NHAY_SAU_DUNG = 2.0     # frame đầu tiên sau đoạn lặp sai khác >= mức này => hình đã nhảy cóc

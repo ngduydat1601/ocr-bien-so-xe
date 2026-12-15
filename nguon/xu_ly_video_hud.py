@@ -15,6 +15,7 @@ from ultralytics import YOLO
 from nguon.cau_hinh import (
     GIAY_CUA_SO_SAU_DUNG,
     GIAY_DUNG_HINH_TOI_THIEU,
+    GIAY_GOP_LUOT,
     GIAY_QUET_LAI_SAU_DUNG,
     GOP_VET_CONF_TACH,
     GOP_VET_LECH_KHAC_XE,
@@ -169,6 +170,59 @@ def _cap_nhat_bau_chon_va_chot(
     return ung_vien_tot
 
 
+def gop_luot_cung_bien(ds_muc: list[dict], nguong_gop_giay: float = GIAY_GOP_LUOT) -> list[dict]:
+    """Gộp các lượt cùng biển khi khoảng không thấy xe giữa hai lượt (giây đầu lượt sau - giây cuối lượt trước) <= ngưỡng.
+    Lượt gộp: ảnh tốt nhất / crop / dữ liệu CSDL / nhãn theo điểm quang học cao nhất như trước;
+    giây đầu, ảnh đầu lấy từ lượt sớm nhất; giây cuối, ảnh cuối lấy từ lượt thấy muộn nhất."""
+    theo_bien: dict[str, list[dict]] = {}
+    for muc in ds_muc:
+        theo_bien.setdefault(muc["bien_so"], []).append(muc)
+
+    ket_qua: list[dict] = []
+    for ds in theo_bien.values():
+        ds.sort(key=lambda m: m["first_seen_sec"])
+        nhom = [ds[0]]
+        for muc in ds[1:]:
+            if muc["first_seen_sec"] - max(m["last_seen_sec"] for m in nhom) > nguong_gop_giay:
+                ket_qua.append(_gop_nhom_luot(nhom))
+                nhom = []
+            nhom.append(muc)
+        ket_qua.append(_gop_nhom_luot(nhom))
+    return sorted(ket_qua, key=lambda x: x["ma_id"])
+
+
+def tach_luot_ghi_duoc(
+    hang_cho: list[dict], moc_giay: float, nguong_gop_giay: float = GIAY_GOP_LUOT
+) -> tuple[list[dict], list[dict]]:
+    """Gộp hàng chờ lượt rồi tách ra các lượt đã chắc chắn không gộp thêm được.
+    moc_giay: giây hiện tại trên video; lượt đã khuất quá ngưỡng gộp tính đến mốc này thì ghi.
+    Trả về (lượt ghi được, hàng chờ còn lại)."""
+    ghi, con = [], []
+    for muc in gop_luot_cung_bien(hang_cho, nguong_gop_giay):
+        # gop_luot_cung_bien chỉ gộp khi giây đầu lượt sau - giây cuối lượt trước <= ngưỡng
+        (ghi if moc_giay - muc["last_seen_sec"] > nguong_gop_giay else con).append(muc)
+    return ghi, con
+
+
+def _gop_nhom_luot(nhom: list[dict]) -> dict:
+    """nhom đã sắp theo giây đầu; trả về 1 lượt (giữ nguyên lượt đơn)."""
+    if len(nhom) == 1:
+        return nhom[0]
+    dau = nhom[0]
+    cuoi = max(nhom, key=lambda m: m["last_seen_sec"])
+    luot = dict(max(nhom, key=lambda m: m["diem_quang_hoc"]))
+    luot.update(
+        first_seen_sec=dau["first_seen_sec"],
+        anh_dau_bytes=dau["anh_dau_bytes"],
+        thoi_gian_thuc_dau=dau["thoi_gian_thuc_dau"],
+        last_seen_sec=cuoi["last_seen_sec"],
+        anh_cuoi_bytes=cuoi["anh_cuoi_bytes"],
+        thoi_gian_thuc_cuoi=cuoi["thoi_gian_thuc_cuoi"],
+        thoi_gian_hien=_dinh_dang_khoang_giay(dau["first_seen_sec"], cuoi["last_seen_sec"], 1, 1.0),
+    )
+    return luot
+
+
 def _chu_ky_khung(khung_bgr: np.ndarray) -> np.ndarray:
     """Ảnh xám thu nhỏ 160x80 dùng để so 2 frame liên tiếp (phát hiện video đứng hình)."""
     nho = cv2.resize(khung_bgr, (160, 80), interpolation=cv2.INTER_AREA)
@@ -202,6 +256,7 @@ class BoTheoDoiVideoHUD:
         self.quy_dao: dict[int, deque[tuple[int, int]]] = {}
         self.ho_so_xe: dict[int, dict] = {}
         self.buoc_hien_tai = 0
+        self.so_lan_cap_nhat_bt = 0  # số lần ByteTrack được cập nhật (không tính bước đứng hình): đo thời gian xe vắng
         self.anh_sang = BoNhanBietAnhSang()  # chỉ ghi nhận trạng thái ánh sáng, chưa nối vào nhánh nhận diện nào
         self._dat_lai_dung_hinh()
         self._dat_lai_tach_ho_so()
@@ -230,6 +285,7 @@ class BoTheoDoiVideoHUD:
             "lan_quet_cuoi": -99,
             "buoc_dau": self.buoc_hien_tai,
             "buoc_thay_cuoi": 0,
+            "lan_cap_nhat_cuoi": self.so_lan_cap_nhat_bt,
             "so_buoc_thay": 0,
             "dt_hien_max": 0,
             "tam_dau_norm": (0.0, 0.0),
@@ -307,6 +363,7 @@ class BoTheoDoiVideoHUD:
         self.quy_dao.clear()
         self.ho_so_xe.clear()
         self.buoc_hien_tai = 0
+        self.so_lan_cap_nhat_bt = 0
         self.anh_sang.dat_lai()
         self._dat_lai_dung_hinh()
         self._dat_lai_tach_ho_so()
@@ -436,6 +493,8 @@ class BoTheoDoiVideoHUD:
         # Trạng thái ánh sáng (chỉ ghi nhận): dùng lại ảnh xám 160x80 vừa tạo ở bước phát hiện đứng hình
         trang_thai_anh_sang = self.anh_sang.cap_nhat(self._chu_ky_truoc, khung_track, giay_buoc)
 
+        self.so_lan_cap_nhat_bt += 1  # cả hai nhánh dưới đều cập nhật ByteTrack đúng một lần
+
         # 1. Phát hiện & theo dõi phương tiện (khi chạy ngầm đưa thẳng <= 640px vào track, không qua bước 1280px)
         conf_xe_thuc = min(float(nguong_conf_xe), 0.22) if h_goc <= 360 else float(nguong_conf_xe)
         t0 = time.perf_counter()
@@ -467,15 +526,12 @@ class BoTheoDoiVideoHUD:
             )
         else:
             hop_xe = mo_hinh_xe.predict(source=khung_track, **tham_so_xe)[0].boxes
-            if hop_xe is not None and len(hop_xe) > 0:
-                bo_theo_doi.update(hop_xe.cpu().numpy(), khung_track)
-                ds_hop_xe = [
-                    (vet.xyxy, vet.score, int(vet.cls), vet.track_id)
-                    for vet in bo_theo_doi.tracked_stracks
-                    if vet.frame_id == bo_theo_doi.frame_id
-                ]
-            else:
-                ds_hop_xe = []
+            # Như lệnh track của thư viện: cập nhật cả frame không có xe, chỉ lấy vết đã xác nhận mà update trả về
+            # (mỗi dòng: x1, y1, x2, y2, id, điểm, lớp, chỉ số)
+            ds_hop_xe = [
+                (vet[:4], vet[5], int(vet[6]), int(vet[4]))
+                for vet in bo_theo_doi.update(hop_xe.cpu().numpy(), khung_track)
+            ]
         t_xe_ms = (time.perf_counter() - t0) * 1000.0
 
         ds_xe_frame: list[dict] = []
@@ -505,6 +561,7 @@ class BoTheoDoiVideoHUD:
                 hs["diem_loai_xe"][ten_loai] = hs["diem_loai_xe"].get(ten_loai, 0.0) + float(conf_xe)
                 hs["loai_xe"] = max(hs["diem_loai_xe"], key=hs["diem_loai_xe"].get)
                 hs["buoc_thay_cuoi"] = self.buoc_hien_tai
+                hs["lan_cap_nhat_cuoi"] = self.so_lan_cap_nhat_bt
                 hs["so_buoc_thay"] += 1
                 if chi_so_frame is not None:
                     if hs.get("frame_dau") is None:
@@ -900,13 +957,14 @@ class BoTheoDoiVideoHUD:
         fps: float = 30.0,
         cho_phep_tat_ca: bool = False,
     ) -> list[dict]:
-        """Dùng cho luồng Stream RTSP: chốt và trả về các xe đã rời khỏi khung hình quá `nguong_buoc_vang` bước để lưu dần vào DB và giải phóng RAM."""
+        """Chốt và trả về các xe đã vắng quá `nguong_buoc_vang` lần cập nhật ByteTrack (không tính bước đứng hình),
+        rồi xóa hồ sơ, quỹ đạo và ánh xạ ID của chúng khỏi RAM. Dùng cho stream và quét thư mục ghi dần."""
         ds_thu_hoach: list[dict] = []
         ds_id_xoa: list[int] = []
 
         for ma_id, hs in self.ho_so_xe.items():
-            buoc_vang = self.buoc_hien_tai - hs["buoc_thay_cuoi"]
-            if not cho_phep_tat_ca and buoc_vang < nguong_buoc_vang:
+            lan_vang = self.so_lan_cap_nhat_bt - hs["lan_cap_nhat_cuoi"]
+            if not cho_phep_tat_ca and lan_vang < nguong_buoc_vang:
                 continue
             if hs["bien_chot"] and not hs.get("da_luu_stream"):
                 muc = self._dong_goi_muc_chot(hs, buoc_frame=buoc_frame, fps=fps)
@@ -918,6 +976,9 @@ class BoTheoDoiVideoHUD:
         for ma_id in ds_id_xoa:
             self.ho_so_xe.pop(ma_id, None)
             self.quy_dao.pop(ma_id, None)
+        if ds_id_xoa:
+            tap_xoa = set(ds_id_xoa)
+            self.anh_xa_id = {k: v for k, v in self.anh_xa_id.items() if v not in tap_xoa}
         return ds_thu_hoach
 
     def lay_danh_sach_xe_chua_nhan_dien(self, buoc_frame: int = 1, fps: float = 30.0) -> list[dict]:
