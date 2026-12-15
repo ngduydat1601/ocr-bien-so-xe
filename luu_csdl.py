@@ -409,10 +409,25 @@ def tim_kiem_bien_so_trong_video(
 ) -> list[dict]:
     """Tra cứu biển số xe trong lịch sử Video/Stream theo khoảng thời gian, trả về tên video + ảnh đầu/cuối + thời gian."""
     bien_sach_tim = re.sub(r"[^A-Z0-9]", "", (bien_so_tim or "").upper().replace("Đ", "D"))
+
+    def _muc_khop(plate_normalized: str | None) -> str | None:
+        bien_db = re.sub(r"[^A-Z0-9]", "", (plate_normalized or "").upper())
+        if bien_sach_tim in bien_db:
+            return "Chính xác" if bien_sach_tim == bien_db else "Chứa chuỗi"
+        if cho_phep_gan_dung and len(bien_sach_tim) >= 5 and _khoang_cach_levenshtein_toi_da_1(bien_sach_tim, bien_db):
+            return "Gần đúng (lệch 1 ký tự)"
+        return None
+
     with closing(_ket_noi_csdl()) as ket_noi:
         ket_noi.row_factory = sqlite3.Row
         dieu_kien = ["source_type IN ('video', 'rtsp')"]
         tham_so: list = []
+        cot_khop = ""
+        if bien_sach_tim:
+            # Lọc biển ngay trong SQL để LIMIT áp dụng sau khi lọc (trước đây lấy 2000 dòng mới nhất rồi mới lọc => bỏ sót biển cũ)
+            ket_noi.create_function("muc_khop", 1, _muc_khop, deterministic=True)
+            dieu_kien.append("muc_khop(plate_normalized) IS NOT NULL")
+            cot_khop = ", muc_khop(plate_normalized) AS muc_do_khop"
 
         if ten_video_loc.strip():
             dieu_kien.append("LOWER(COALESCE(video_name, '')) LIKE ?")
@@ -435,26 +450,10 @@ def tim_kiem_bien_so_trong_video(
             SELECT id, captured_at, plate_raw, plate_normalized, format_status,
                    det_confidence, ocr_confidence, source_type, video_name, video_path,
                    time_source, first_seen_sec, last_seen_sec, event_first_at, event_last_at,
-                   image_full_path, image_crop_path, image_first_path, image_last_path
+                   image_full_path, image_crop_path, image_first_path, image_last_path{cot_khop}
             FROM lich_su_bien_so
             WHERE {' AND '.join(dieu_kien)}
             ORDER BY id DESC
-            LIMIT 2000
+            LIMIT ?
         """
-        cac_dong = [dict(r) for r in ket_noi.execute(sql, tham_so).fetchall()]
-
-    if not bien_sach_tim:
-        return cac_dong[:gioi_han]
-
-    ket_qua: list[dict] = []
-    for dong in cac_dong:
-        bien_db = re.sub(r"[^A-Z0-9]", "", (dong.get("plate_normalized") or "").upper())
-        if bien_sach_tim in bien_db:
-            dong["muc_do_khop"] = "Chính xác" if bien_sach_tim == bien_db else "Chứa chuỗi"
-            ket_qua.append(dong)
-        elif cho_phep_gan_dung and len(bien_sach_tim) >= 5 and _khoang_cach_levenshtein_toi_da_1(bien_sach_tim, bien_db):
-            dong["muc_do_khop"] = "Gần đúng (lệch 1 ký tự)"
-            ket_qua.append(dong)
-        if len(ket_qua) >= gioi_han:
-            break
-    return ket_qua
+        return [dict(r) for r in ket_noi.execute(sql, [*tham_so, int(gioi_han)]).fetchall()]
