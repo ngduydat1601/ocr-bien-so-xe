@@ -8,19 +8,37 @@ THU_MUC_GOC = Path(__file__).resolve().parent.parent
 THU_MUC_MO_HINH = THU_MUC_GOC / "mo_hinh"
 
 # Đường dẫn mô hình phát hiện & các mô hình OCR trên GPU
-MO_HINH_PHUONG_TIEN = THU_MUC_MO_HINH / "yolo26n.pt"
+MO_HINH_PHUONG_TIEN = THU_MUC_MO_HINH / "yolo26n_4class.pt"
 MO_HINH_DETECT = THU_MUC_MO_HINH / "litealpr_yolov8n_eff.pt"
 MO_HINH_OCR = THU_MUC_MO_HINH / "ocr_plate_finetuned_v3.onnx"
 MO_HINH_MAU_BIEN = THU_MUC_MO_HINH / "phan_loai_mau_bien.npz"
 PHIEN_BAN_MO_HINH = "litealpr_yolov8n_eff.pt + ocr_plate_finetuned_v3.onnx"
 
-# Nhãn lớp phương tiện chuẩn COCO cho theo dõi Video HUD (ByteTrack)
+# Nhãn lớp phương tiện chuẩn của model yolo26n_4class.pt (4 class)
 LOP_PHUONG_TIEN_COCO = {
-    2: "Ô tô",
-    7: "Xe tải",
-    5: "Xe buýt",
-    3: "Xe máy",
+    0: "Xe máy",
+    1: "Ô tô",
+    2: "Xe tải",
+    3: "Xe khách",
 }
+
+# Nhãn lớp phương tiện trên model yolo26n.pt gốc (COCO 80 class)
+LOP_PHUONG_TIEN_GOC_COCO = {
+    2: "Ô tô",
+    3: "Xe máy",
+    5: "Xe khách",
+    7: "Xe tải",
+}
+
+NHAN_HIEN_THI_PHUONG_TIEN = {
+    "yolo26n_4class.pt": "YOLO26n 4-class (yolo26n_4class.pt)",
+    "yolo26n.pt": "YOLO26n Gốc COCO (yolo26n.pt)",
+}
+
+
+def lay_bang_lop_phuong_tien(ten_file: str) -> dict[int, str]:
+    """Trả về bảng ánh xạ ID lớp -> tên xe phù hợp với model 4-class hoặc model COCO gốc."""
+    return LOP_PHUONG_TIEN_COCO if "4class" in ten_file.lower() else LOP_PHUONG_TIEN_GOC_COCO
 
 NHAN_HIEN_THI_DETECT = {
     "litealpr_yolov8n_eff.pt": "LiteALPR YOLOv8n-Eff (litealpr_yolov8n_eff.pt)",

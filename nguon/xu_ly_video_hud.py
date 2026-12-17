@@ -192,6 +192,16 @@ def _xoa_vet_tracker(mo_hinh_xe: YOLO, bo_theo_doi=None) -> bool:
     return bool(ds_tracker)
 
 
+def tao_bo_theo_doi_bytetrack():
+    """Khởi tạo một instance BYTETracker độc lập (chạy trên CPU cho luồng Batch Video)."""
+    from ultralytics.trackers.byte_tracker import BYTETracker
+    from ultralytics.utils import IterableSimpleNamespace, YAML
+    from ultralytics.utils.checks import check_yaml
+
+    cau_hinh_bt = IterableSimpleNamespace(**YAML.load(check_yaml("bytetrack.yaml")))
+    return BYTETracker(cau_hinh_bt)
+
+
 class BoTheoDoiVideoHUD:
     """Quản lý trạng thái theo dõi phương tiện (#ID), bầu chọn biển số ổn định và dựng giao diện HUD."""
 
@@ -225,6 +235,7 @@ class BoTheoDoiVideoHUD:
             "diem_loai_xe": {},
             "diem_bau_chon": {},
             "anh_theo_bien": {},
+            "anh_dau_theo_bien": {},
             "bien_chot": "",
             "ocr_tot_nhat": 0.0,
             "lan_quet_cuoi": -99,
@@ -237,6 +248,8 @@ class BoTheoDoiVideoHUD:
             "anh_canh_loi_bytes": b"",
             "anh_lan_dau_bytes": b"",
             "anh_lan_cuoi_bytes": b"",
+            "_khung_cuoi_np": None,
+            "_khung_loi_np": None,
             "thoi_gian_thuc_dau": None,
             "thoi_gian_thuc_cuoi": None,
             "frame_dau": None,
@@ -278,17 +291,21 @@ class BoTheoDoiVideoHUD:
         text = phieu["text"]
         cu = hs["anh_theo_bien"].get(text)
         if cu is None or phieu["diem_qh"] >= cu[0]:
+            bytes_khung = phieu["lay_bytes"]()
+            if cu is None and bytes_khung:
+                hs.setdefault("anh_dau_theo_bien", {}).setdefault(text, bytes_khung)
             hs["anh_theo_bien"][text] = (
                 phieu["diem_qh"],
                 phieu["conf"],
                 phieu["anh"],
                 phieu["con_choi"],
-                phieu["lay_bytes"](),
+                bytes_khung,
                 phieu["du_lieu_db"],
             )
         _cap_nhat_bau_chon_va_chot(hs, text, phieu["conf"], phieu["tam"], phieu["buoc"], nguong_diem_chot)
         if hs["bien_chot"]:
             hs["anh_canh_loi_bytes"] = b""
+            hs["_khung_loi_np"] = None
             hs["crop_bien_loi"] = None
 
     def _dat_lai_dung_hinh(self) -> None:
@@ -307,6 +324,7 @@ class BoTheoDoiVideoHUD:
         self.quy_dao.clear()
         self.ho_so_xe.clear()
         self.buoc_hien_tai = 0
+        self._bo_tracker_batch = None
         self.anh_sang.dat_lai()
         self._dat_lai_dung_hinh()
         self._dat_lai_tach_ho_so()
@@ -379,6 +397,7 @@ class BoTheoDoiVideoHUD:
         giay_moi_buoc: float | None = None,
         chi_so_frame: int | None = None,
         bo_theo_doi=None,
+        imgsz_xe: int = 640,
     ) -> dict:
         """Chạy theo dõi xe + đọc biển thích nghi mọi độ phân giải (144p → 4K) + tùy chọn bỏ vẽ HUD khi quét nhanh.
         giay_moi_buoc = buoc_frame / fps (để đo độ dài đoạn video đứng hình); None => coi 1 bước ~ 0.133 s (15 FPS, nhảy 2)."""
@@ -399,19 +418,9 @@ class BoTheoDoiVideoHUD:
                 )
             return khung_hien_cache[0]
 
-        if ve_hud:
-            khung_track = _lay_khung_hien()
-            ty_le_track = ty_le_hien
-        elif w_goc > 640:
-            ty_le_track = 640.0 / float(w_goc)
-            khung_track = cv2.resize(
-                khung_goc_bgr,
-                (640, max(1, int(h_goc * ty_le_track))),
-                interpolation=cv2.INTER_LINEAR,
-            )
-        else:
-            ty_le_track = 1.0
-            khung_track = khung_goc_bgr
+        # Đồng bộ chuẩn khung hình 1280px cho ByteTrack ở cả chế độ hiển thị HUD lẫn chạy ngầm
+        khung_track = _lay_khung_hien()
+        ty_le_track = ty_le_hien
 
         ty_le_nguoc_track = 1.0 / ty_le_track
         ty_le_sang_hien = ty_le_hien / ty_le_track
@@ -428,7 +437,7 @@ class BoTheoDoiVideoHUD:
                 "bien_ocr_ms": 0.0,
                 "tong_ms": 0.0,
                 "so_xe_khung_hinh": len(ds_xe_cu),
-                "tong_xe_da_chot_bien": sum(1 for v in self.ho_so_xe.values() if v["bien_chot"]),
+                "tong_xe_da_chot_bien": len({v["bien_chot"] for v in self.ho_so_xe.values() if v["bien_chot"]}),
                 "dung_hinh": True,
                 "trang_thai_anh_sang": self.anh_sang.trang_thai,
             }
@@ -440,7 +449,7 @@ class BoTheoDoiVideoHUD:
         conf_xe_thuc = min(float(nguong_conf_xe), 0.22) if h_goc <= 360 else float(nguong_conf_xe)
         t0 = time.perf_counter()
         tham_so_xe = dict(
-            imgsz=640,
+            imgsz=int(imgsz_xe),
             conf=conf_xe_thuc,
             iou=0.5,
             classes=ds_ma_lop_xe,
@@ -478,11 +487,18 @@ class BoTheoDoiVideoHUD:
                 ds_hop_xe = []
         t_xe_ms = (time.perf_counter() - t0) * 1000.0
 
+        bytes_khung_frame_cache: list[bytes | None] = [None]
+
+        def _lay_bytes_frame_nay() -> bytes:
+            if bytes_khung_frame_cache[0] is None:
+                ok_jpg, buf_jpg = cv2.imencode(".jpg", _lay_khung_hien(), [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+                bytes_khung_frame_cache[0] = buf_jpg.tobytes() if ok_jpg else b""
+            return bytes_khung_frame_cache[0]
+
         ds_xe_frame: list[dict] = []
         if ds_hop_xe:
             thoi_diem_hien_tai = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            ok_khung_sach, buf_khung_sach = cv2.imencode(".jpg", _lay_khung_hien(), [int(cv2.IMWRITE_JPEG_QUALITY), 85])
-            bytes_khung_sach_frame = buf_khung_sach.tobytes() if ok_khung_sach else b""
+            khung_sach_np = _lay_khung_hien()
 
             for box, conf_xe, ma_lop, ma_id in ds_hop_xe:
                 xt1, yt1, xt2, yt2 = [float(v) for v in box]
@@ -510,24 +526,26 @@ class BoTheoDoiVideoHUD:
                     if hs.get("frame_dau") is None:
                         hs["frame_dau"] = int(chi_so_frame)
                     hs["frame_cuoi"] = int(chi_so_frame)
-                if bytes_khung_sach_frame:
-                    if not hs["anh_lan_dau_bytes"]:
-                        hs["anh_lan_dau_bytes"] = bytes_khung_sach_frame
+                if not hs["anh_lan_dau_bytes"]:
+                    bytes_dau = _lay_bytes_frame_nay()
+                    if bytes_dau:
+                        hs["anh_lan_dau_bytes"] = bytes_dau
                         hs["thoi_gian_thuc_dau"] = thoi_diem_hien_tai
-                    hs["anh_lan_cuoi_bytes"] = bytes_khung_sach_frame
-                    hs["thoi_gian_thuc_cuoi"] = thoi_diem_hien_tai
+                hs["_khung_cuoi_np"] = khung_sach_np
+                hs["anh_lan_cuoi_bytes"] = b""
+                hs["thoi_gian_thuc_cuoi"] = thoi_diem_hien_tai
                 box_hien = (int(xh1), int(yh1), int(xh2), int(yh2))
                 tam_norm_xe = (((xh1 + xh2) * 0.5) / max(1.0, float(self.chieu_rong_hien)), ((yh1 + yh2) * 0.5) / max(1.0, float(h_hien)))
                 if hs["so_buoc_thay"] == 1:
                     hs["tam_dau_norm"] = tam_norm_xe
                 hs["tam_cuoi_norm"] = tam_norm_xe
                 dt_hien = max(1, (box_hien[2] - box_hien[0]) * (box_hien[3] - box_hien[1]))
-                if not hs["bien_chot"] and (not hs["anh_canh_loi_bytes"] or dt_hien > hs["dt_hien_max"] * 1.15):
+                chua_co_anh_loi = not hs["anh_canh_loi_bytes"] and hs.get("_khung_loi_np") is None
+                if not hs["bien_chot"] and (chua_co_anh_loi or dt_hien > hs["dt_hien_max"] * 1.15):
                     hs["dt_hien_max"] = max(hs["dt_hien_max"], dt_hien)
-                    ok_err, buf_err = cv2.imencode(".jpg", _lay_khung_hien(), [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-                    if ok_err:
-                        hs["anh_canh_loi_bytes"] = buf_err.tobytes()
-                        hs["hop_xe_anh_loi"] = box_hien
+                    hs["_khung_loi_np"] = khung_sach_np
+                    hs["anh_canh_loi_bytes"] = b""
+                    hs["hop_xe_anh_loi"] = box_hien
                 else:
                     hs["dt_hien_max"] = max(hs["dt_hien_max"], dt_hien)
                 self.quy_dao.setdefault(int(ma_id), deque(maxlen=36)).append(((box_hien[0] + box_hien[2]) // 2, box_hien[3]))
@@ -541,9 +559,8 @@ class BoTheoDoiVideoHUD:
 
         self._ds_xe_frame_cuoi = ds_xe_frame
 
-        # 2. Cắt crop xe ở độ phân giải gốc (tự phóng nét BICUBIC nếu video 144p..360p, thu gọn 768px nếu 4K)
-        ds_crop_xe: list[np.ndarray] = []
-        ds_meta_xe: list[tuple[dict, float]] = []
+        # 2. Lọc các xe cần quét biển số ở bước hiện tại (bỏ qua xe đã chốt ổn định đang trong chu kỳ nghỉ)
+        ds_xe_can_quet: list[dict] = []
         for xe in ds_xe_frame:
             hs = self.ho_so_xe[xe["id"]]
             tong_diem_chot = hs["diem_bau_chon"].get(hs["bien_chot"], 0.0)
@@ -563,74 +580,69 @@ class BoTheoDoiVideoHUD:
                 and (self.buoc_hien_tai - hs["lan_quet_cuoi"]) < chu_ky_nghi
             ):
                 continue
-            x1, y1, x2, y2 = xe["box_goc"]
-            crop_xe = khung_goc_bgr[y1:y2, x1:x2]
-            if crop_xe.size == 0:
-                continue
-            hc, wc = crop_xe.shape[:2]
-            ty_le_c = 1.0
-            if max(hc, wc) > 768:
-                ty_le_c = 768.0 / float(max(hc, wc))
-                crop_xe = cv2.resize(crop_xe, (int(wc * ty_le_c), int(hc * ty_le_c)), interpolation=cv2.INTER_LINEAR)
-            elif max(hc, wc) < 256:
-                ty_le_c = 256.0 / float(max(1, max(hc, wc)))
-                crop_xe = cv2.resize(crop_xe, (int(wc * ty_le_c), int(hc * ty_le_c)), interpolation=cv2.INTER_CUBIC)
             hs["lan_quet_cuoi"] = self.buoc_hien_tai
-            ds_crop_xe.append(crop_xe)
-            ds_meta_xe.append((xe, ty_le_c))
+            ds_xe_can_quet.append(xe)
 
-        # 3. Chạy Batch YOLO tìm biển số trên các vùng crop xe + Batch SVTR26 đọc chữ
+        # 3. Chạy YOLO tìm biển số 1 lần trên toàn khung hình rồi ghép vào từng xe + Batch SVTR26 đọc chữ
         t1 = time.perf_counter()
         t_ocr_ms = 0.0
-        if ds_crop_xe:
+        if ds_xe_can_quet:
             la_res_thap = h_goc <= 480
             conf_bien_predict = min(float(nguong_conf_bien), 0.18) if h_goc <= 360 else float(nguong_conf_bien)
-            kq_bien_lo = mo_hinh_bien.predict(
-                source=ds_crop_xe,
+            kq_toan_khung = mo_hinh_bien.predict(
+                source=khung_goc_bgr,
                 imgsz=640,
                 conf=conf_bien_predict,
                 iou=0.5,
                 half=dung_fp16,
-                batch=min(16, len(ds_crop_xe)),
                 device=thiet_bi,
                 verbose=False,
-            )
+            )[0]
             t_bien_ms = (time.perf_counter() - t1) * 1000.0
 
             he_so_res = min(1.0, h_goc / 1080.0)
             le_ria = max(1, int(6 * he_so_res))
             rong_bien_min = max(9, int(34 * he_so_res))
             cao_bien_min = max(4, int(14 * he_so_res))
-            nguong_dc_min = conf_bien_predict if la_res_thap else max(float(nguong_conf_bien), 0.42)
+            nguong_dc_min = conf_bien_predict if la_res_thap else max(float(nguong_conf_bien), 0.30)
 
             ds_crop_bien: list[np.ndarray] = []
             ds_lien_ket_id: list[tuple[int, np.ndarray, float, list[int]]] = []
 
-            for (xe, ty_le_c), kq_b in zip(ds_meta_xe, kq_bien_lo):
+            if kq_toan_khung.boxes is not None and len(kq_toan_khung.boxes) > 0:
+                boxes_toan_khung = kq_toan_khung.boxes.xyxy.cpu().numpy()
+                confs_toan_khung = kq_toan_khung.boxes.conf.cpu().numpy()
+            else:
+                boxes_toan_khung = np.empty((0, 4), dtype=np.float32)
+                confs_toan_khung = np.empty((0,), dtype=np.float32)
+
+            for xe in ds_xe_can_quet:
                 hs_xe = self.ho_so_xe[xe["id"]]
                 hs_xe["so_lan_quet_bien"] += 1
-                if kq_b.boxes is None or len(kq_b.boxes) == 0:
+                if len(boxes_toan_khung) == 0:
                     continue
                 xg1, yg1, xg2, yg2 = xe["box_goc"]
                 dt_xe_nay = max(1, (xg2 - xg1) * (yg2 - yg1))
 
-                boxes_b = kq_b.boxes.xyxy.cpu().numpy()
-                confs_b = kq_b.boxes.conf.cpu().numpy()
+                cac_hop_trong_xe = [
+                    (bb, dc)
+                    for bb, dc in zip(boxes_toan_khung, confs_toan_khung)
+                    if xg1 <= ((bb[0] + bb[2]) * 0.5) <= xg2 and yg1 <= ((bb[1] + bb[3]) * 0.5) <= yg2
+                ]
+                if not cac_hop_trong_xe:
+                    continue
+
                 rong_xe_goc = max(1.0, float(xg2 - xg1))
                 ung_vien_hop = sorted(
-                    zip(boxes_b, confs_b),
-                    key=lambda cap_b: float(cap_b[1]) * (1.0 - 0.30 * abs((((cap_b[0][0] + cap_b[0][2]) * 0.5 / ty_le_c) / rong_xe_goc) - 0.5)),
+                    cac_hop_trong_xe,
+                    key=lambda cap_b: float(cap_b[1]) * (1.0 - 0.30 * abs((((cap_b[0][0] + cap_b[0][2]) * 0.5 - xg1) / rong_xe_goc) - 0.5)),
                     reverse=True,
                 )
                 so_hop_xe_nay = 0
                 for bb, dc in ung_vien_hop:
                     dc_f = float(dc)
                     hs_xe["det_bien_max"] = max(hs_xe["det_bien_max"], dc_f)
-                    bx1, by1, bx2, by2 = [int(v) for v in bb]
-                    gx1 = xg1 + int(bx1 / ty_le_c)
-                    gy1 = yg1 + int(by1 / ty_le_c)
-                    gx2 = xg1 + int(bx2 / ty_le_c)
-                    gy2 = yg1 + int(by2 / ty_le_c)
+                    gx1, gy1, gx2, gy2 = [int(v) for v in bb]
 
                     det_thap = dc_f < nguong_dc_min
                     if dc_f < conf_bien_predict:
@@ -695,7 +707,7 @@ class BoTheoDoiVideoHUD:
                 t2 = time.perf_counter()
                 kq_ocr_lo = doc_lo_ky_tu_svtr26(ds_crop_bien, bo_svtr_onnx[0], bo_svtr_onnx[1])
                 t_ocr_ms = (time.perf_counter() - t2) * 1000.0
-                det_moi_xe_ms = t_bien_ms / max(1, len(ds_crop_xe))
+                det_moi_xe_ms = t_bien_ms / max(1, len(ds_xe_can_quet))
                 ocr_moi_bien_ms = t_ocr_ms / max(1, len(ds_crop_bien))
                 bytes_khung_sach: bytes | None = None
                 nguong_ocr_min = 0.62 if la_res_thap else 0.72
@@ -735,7 +747,7 @@ class BoTheoDoiVideoHUD:
                     if cham_ria and (trang_thai != "VALID" or float(ocr_conf) < 0.85):
                         hs["ly_do_loc_bien"]["Biển chạm sát mép khung hình"] = hs["ly_do_loc_bien"].get("Biển chạm sát mép khung hình", 0) + 1
                         continue
-                    if det_thap and (trang_thai != "VALID" or float(ocr_conf) < 0.90):
+                    if det_thap and (trang_thai != "VALID" or float(ocr_conf) < 0.85):
                         hs["ly_do_loc_bien"]["Độ tin cậy Det biển thấp"] = hs["ly_do_loc_bien"].get("Độ tin cậy Det biển thấp", 0) + 1
                         continue
 
@@ -745,26 +757,18 @@ class BoTheoDoiVideoHUD:
                             hs["diem_tho_max"] = diem_ut
                             hs["ocr_tho_tot_nhat"] = (text_chuan or raw_text, float(ocr_conf), trang_thai)
                             hs["crop_bien_loi"] = anh_luu_hud
-                            ok_eb, buf_eb = cv2.imencode(".jpg", _lay_khung_hien(), [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-                            if ok_eb:
-                                hs["anh_canh_loi_bytes"] = buf_eb.tobytes()
-                                hs["hop_bien_anh_loi"] = bbox_hien
-                                xe_hien_id = next((x for x in ds_xe_frame if x["id"] == ma_id), None)
-                                if xe_hien_id is not None:
-                                    hs["hop_xe_anh_loi"] = xe_hien_id["box_hien"]
+                            hs["_khung_loi_np"] = _lay_khung_hien()
+                            hs["anh_canh_loi_bytes"] = b""
+                            hs["hop_bien_anh_loi"] = bbox_hien
+                            xe_hien_id = next((x for x in ds_xe_frame if x["id"] == ma_id), None)
+                            if xe_hien_id is not None:
+                                hs["hop_xe_anh_loi"] = xe_hien_id["box_hien"]
 
                     if ocr_conf < nguong_ocr_min or trang_thai != "VALID" or ma_id in da_bau_chon_frame:
                         continue
 
                     # Chấm điểm trên ảnh gốc để ưu tiên giữ frame tự nhiên không chói; nén JPEG khung toàn cảnh để chạy video 30 phút cực nhẹ RAM
                     diem_quang_hoc, con_choi = _cham_diem_quang_hoc_crop(crop_bien, ocr_conf)
-
-                    def _lay_bytes_khung() -> bytes:
-                        nonlocal bytes_khung_sach
-                        if bytes_khung_sach is None:
-                            ok_jpg, buf_jpg = cv2.imencode(".jpg", _lay_khung_hien(), [int(cv2.IMWRITE_JPEG_QUALITY), 85])
-                            bytes_khung_sach = buf_jpg.tobytes() if ok_jpg else b""
-                        return bytes_khung_sach
 
                     phieu = {
                         "text": text_chuan,
@@ -774,7 +778,7 @@ class BoTheoDoiVideoHUD:
                         "diem_qh": diem_quang_hoc,
                         "con_choi": con_choi,
                         "anh": anh_luu_hud,
-                        "lay_bytes": _lay_bytes_khung,
+                        "lay_bytes": _lay_bytes_frame_nay,
                         "du_lieu_db": {
                             "plate_raw": raw_text,
                             "plate_normalized": text_chuan,
@@ -827,10 +831,10 @@ class BoTheoDoiVideoHUD:
         else:
             t_bien_ms = 0.0
 
-        # 4. Kết xuất giao diện HUD (bỏ qua nếu đang ở bước ẩn của chế độ Quét nhanh Video dài)
-        anh_hien = self._ve_giao_dien_hud(_lay_khung_hien(), ds_xe_frame) if ve_hud else None
+        # 4. Kết xuất giao diện HUD (copy khung để không vẽ đè lên bản sạch lưu bằng chứng)
+        anh_hien = self._ve_giao_dien_hud(_lay_khung_hien().copy(), ds_xe_frame) if ve_hud else None
         tong_ms = t_xe_ms + t_bien_ms + t_ocr_ms
-        so_xe_co_bien = sum(1 for v in self.ho_so_xe.values() if v["bien_chot"])
+        so_xe_co_bien = len({v["bien_chot"] for v in self.ho_so_xe.values() if v["bien_chot"]})
 
         return {
             "anh_ve": anh_hien,
@@ -841,6 +845,442 @@ class BoTheoDoiVideoHUD:
             "tong_xe_da_chot_bien": so_xe_co_bien,
             "dung_hinh": False,
             "trang_thai_anh_sang": trang_thai_anh_sang,
+        }
+
+    def xu_ly_lo_khung_hud(
+        self,
+        ds_khung_bgr: list[np.ndarray],
+        mo_hinh_xe: YOLO,
+        mo_hinh_bien: YOLO,
+        bo_svtr_onnx: tuple,
+        thiet_bi: str,
+        ds_ma_lop_xe: list[int],
+        nguong_conf_xe: float = 0.35,
+        nguong_conf_bien: float = 0.25,
+        bat_chuan_hoa: bool = True,
+        model_version: str = PHIEN_BAN_MO_HINH,
+        giay_moi_buoc: float | None = None,
+        chi_so_frame_cuoi: int | None = None,
+        buoc_frame: int = 1,
+        bo_theo_doi=None,
+        imgsz_xe: int = 640,
+    ) -> dict:
+        """Hướng 1 (chạy ngầm Video): Gom lô Batch GPU cho YOLO xe & YOLO biển, chạy ByteTrack tuần tự trên CPU."""
+        so_khung = len(ds_khung_bgr)
+        if so_khung == 0:
+            return {"so_buoc": 0, "xe_ms": 0.0, "bien_ocr_ms": 0.0, "tong_ms": 0.0, "tong_xe_da_chot_bien": 0}
+
+        tracker = bo_theo_doi if bo_theo_doi is not None else self._bo_tracker_batch
+        if tracker is None:
+            tracker = self._bo_tracker_batch = tao_bo_theo_doi_bytetrack()
+
+        dung_fp16 = thiet_bi != "cpu"
+        giay_buoc = giay_moi_buoc or (2.0 / 15.0)
+        bf_an_toan = max(1, int(buoc_frame or 1))
+
+        # A. Chuẩn bị khung 1280px cho cả lô để chạy Batch GPU YOLO phương tiện
+        ds_meta_lo: list[dict] = []
+        for idx_k, khung_goc_bgr in enumerate(ds_khung_bgr):
+            h_goc, w_goc = khung_goc_bgr.shape[:2]
+            ty_le_hien = self.chieu_rong_hien / float(max(1, w_goc))
+            h_hien = int(h_goc * ty_le_hien)
+            noi_suy_khung = cv2.INTER_CUBIC if w_goc < self.chieu_rong_hien else cv2.INTER_LINEAR
+            khung_track = (
+                cv2.resize(khung_goc_bgr, (self.chieu_rong_hien, h_hien), interpolation=noi_suy_khung)
+                if w_goc != self.chieu_rong_hien
+                else khung_goc_bgr.copy()
+            )
+            chi_so_f = (
+                chi_so_frame_cuoi - (so_khung - 1 - idx_k) * bf_an_toan
+                if chi_so_frame_cuoi is not None
+                else None
+            )
+            ds_meta_lo.append({
+                "khung_goc": khung_goc_bgr,
+                "khung_track": khung_track,
+                "h_goc": h_goc,
+                "w_goc": w_goc,
+                "ty_le_hien": ty_le_hien,
+                "h_hien": h_hien,
+                "chi_so_frame": chi_so_f,
+                "bytes_cache": [None],
+            })
+
+        # B. Batch GPU 1 lần cho YOLO phát hiện phương tiện
+        h_dau = ds_meta_lo[0]["h_goc"]
+        conf_xe_thuc = min(float(nguong_conf_xe), 0.22) if h_dau <= 360 else float(nguong_conf_xe)
+        t0 = time.perf_counter()
+        ds_kq_xe = mo_hinh_xe.predict(
+            source=[m["khung_track"] for m in ds_meta_lo],
+            imgsz=int(imgsz_xe),
+            conf=conf_xe_thuc,
+            iou=0.5,
+            classes=ds_ma_lop_xe,
+            half=dung_fp16,
+            batch=so_khung,
+            device=thiet_bi,
+            verbose=False,
+        )
+        t_xe_ms = (time.perf_counter() - t0) * 1000.0
+
+        # C. Chạy ByteTrack tuần tự trên CPU theo đúng thứ tự frame & lọc xe cần quét biển
+        thoi_diem_hien_tai = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        ds_can_bien_lo: list[tuple[dict, list[dict], list[dict]]] = []
+
+        def _lay_bytes_cho_meta(meta: dict) -> bytes:
+            if meta["bytes_cache"][0] is None:
+                ok_jpg, buf_jpg = cv2.imencode(".jpg", meta["khung_track"], [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+                meta["bytes_cache"][0] = buf_jpg.tobytes() if ok_jpg else b""
+            return meta["bytes_cache"][0]
+
+        for m, kq_xe in zip(ds_meta_lo, ds_kq_xe):
+            self.buoc_hien_tai += 1
+            buoc_nay = self.buoc_hien_tai
+            m["buoc"] = buoc_nay
+            khung_goc_bgr = m["khung_goc"]
+            khung_track = m["khung_track"]
+            h_goc, w_goc = m["h_goc"], m["w_goc"]
+            ty_le_hien, h_hien = m["ty_le_hien"], m["h_hien"]
+            ty_le_nguoc_track = 1.0 / ty_le_hien
+            chi_so_frame = m["chi_so_frame"]
+
+            if self._kiem_tra_dung_hinh(khung_goc_bgr, mo_hinh_xe, giay_buoc, bo_theo_doi=tracker):
+                self.so_buoc_bo_qua_dung_hinh += 1
+                continue
+
+            self.anh_sang.cap_nhat(self._chu_ky_truoc, khung_track, giay_buoc)
+            hop_xe = kq_xe.boxes
+            if hop_xe is not None and len(hop_xe) > 0:
+                tracker.update(hop_xe.cpu().numpy(), khung_track)
+                ds_hop_xe = [
+                    (vet.xyxy, vet.score, int(vet.cls), vet.track_id)
+                    for vet in tracker.tracked_stracks
+                    if vet.frame_id == tracker.frame_id
+                ]
+            else:
+                ds_hop_xe = []
+
+            ds_xe_frame: list[dict] = []
+            for box, conf_xe, ma_lop, ma_id in ds_hop_xe:
+                xh1, yh1, xh2, yh2 = [float(v) for v in box]
+                if (xh2 - xh1) < 18 or (yh2 - yh1) < 18:
+                    continue
+                x1, y1 = int(xh1 * ty_le_nguoc_track), int(yh1 * ty_le_nguoc_track)
+                x2, y2 = int(xh2 * ty_le_nguoc_track), int(yh2 * ty_le_nguoc_track)
+                ten_loai = LOP_PHUONG_TIEN_COCO.get(int(ma_lop), "Xe")
+                ma_track = int(ma_id)
+                ma_id_hs = self.anh_xa_id.get(ma_track, ma_track)
+                hs = self.ho_so_xe.get(ma_id_hs)
+                if hs is None:
+                    hs = self.ho_so_xe[ma_id_hs] = self._tao_ho_so(ma_id_hs, ma_track, ten_loai, f"#{ma_track}")
+                    hs["buoc_dau"] = buoc_nay
+                hs["diem_loai_xe"][ten_loai] = hs["diem_loai_xe"].get(ten_loai, 0.0) + float(conf_xe)
+                hs["loai_xe"] = max(hs["diem_loai_xe"], key=hs["diem_loai_xe"].get)
+                hs["buoc_thay_cuoi"] = buoc_nay
+                hs["so_buoc_thay"] += 1
+                if chi_so_frame is not None:
+                    if hs.get("frame_dau") is None:
+                        hs["frame_dau"] = int(chi_so_frame)
+                    hs["frame_cuoi"] = int(chi_so_frame)
+                if not hs["anh_lan_dau_bytes"]:
+                    bytes_dau = _lay_bytes_cho_meta(m)
+                    if bytes_dau:
+                        hs["anh_lan_dau_bytes"] = bytes_dau
+                        hs["thoi_gian_thuc_dau"] = thoi_diem_hien_tai
+                hs["_khung_cuoi_np"] = khung_track
+                hs["anh_lan_cuoi_bytes"] = b""
+                hs["thoi_gian_thuc_cuoi"] = thoi_diem_hien_tai
+                box_hien = (int(xh1), int(yh1), int(xh2), int(yh2))
+                tam_norm_xe = (((xh1 + xh2) * 0.5) / max(1.0, float(self.chieu_rong_hien)), ((yh1 + yh2) * 0.5) / max(1.0, float(h_hien)))
+                if hs["so_buoc_thay"] == 1:
+                    hs["tam_dau_norm"] = tam_norm_xe
+                hs["tam_cuoi_norm"] = tam_norm_xe
+                dt_hien = max(1, (box_hien[2] - box_hien[0]) * (box_hien[3] - box_hien[1]))
+                chua_co_anh_loi = not hs["anh_canh_loi_bytes"] and hs.get("_khung_loi_np") is None
+                if not hs["bien_chot"] and (chua_co_anh_loi or dt_hien > hs["dt_hien_max"] * 1.15):
+                    hs["dt_hien_max"] = max(hs["dt_hien_max"], dt_hien)
+                    hs["_khung_loi_np"] = khung_track
+                    hs["anh_canh_loi_bytes"] = b""
+                    hs["hop_xe_anh_loi"] = box_hien
+                else:
+                    hs["dt_hien_max"] = max(hs["dt_hien_max"], dt_hien)
+                self.quy_dao.setdefault(int(ma_id_hs), deque(maxlen=36)).append(((box_hien[0] + box_hien[2]) // 2, box_hien[3]))
+                ds_xe_frame.append({
+                    "id": int(ma_id_hs),
+                    "loai_xe": hs["loai_xe"],
+                    "conf_xe": float(conf_xe),
+                    "box_hien": box_hien,
+                    "box_goc": (max(0, x1), max(0, y1), min(w_goc, x2), min(h_goc, y2)),
+                })
+
+            self._ds_xe_frame_cuoi = ds_xe_frame
+            ds_xe_can_quet: list[dict] = []
+            for xe in ds_xe_frame:
+                hs = self.ho_so_xe[xe["id"]]
+                tong_diem_chot = hs["diem_bau_chon"].get(hs["bien_chot"], 0.0)
+                anh_hien_tai_con_choi = (
+                    hs["anh_theo_bien"].get(hs["bien_chot"])[3]
+                    if hs["bien_chot"] in hs["anh_theo_bien"]
+                    else True
+                )
+                chu_ky_nghi = 2 if anh_hien_tai_con_choi else 6
+                dang_quet_lai_sau_dung = buoc_nay <= self._quet_lai_den_buoc
+                dang_cho_tach = buoc_nay - hs.get("cho_tach", {}).get("buoc", -10**9) <= SO_BUOC_CHO_TACH_HO_SO
+                if (
+                    tong_diem_chot >= 2.7
+                    and not dang_quet_lai_sau_dung
+                    and not dang_cho_tach
+                    and (buoc_nay - hs["lan_quet_cuoi"]) < chu_ky_nghi
+                ):
+                    continue
+                hs["lan_quet_cuoi"] = buoc_nay
+                ds_xe_can_quet.append(xe)
+
+            if ds_xe_can_quet:
+                ds_can_bien_lo.append((m, ds_xe_frame, ds_xe_can_quet))
+
+        # D. Batch GPU 1 lần cho YOLO phát hiện biển số trên các frame có xe cần quét
+        t1 = time.perf_counter()
+        t_bien_ms = 0.0
+        t_ocr_ms = 0.0
+        if ds_can_bien_lo:
+            la_res_thap = h_dau <= 480
+            conf_bien_predict = min(float(nguong_conf_bien), 0.18) if h_dau <= 360 else float(nguong_conf_bien)
+            ds_kq_bien = mo_hinh_bien.predict(
+                source=[muc[0]["khung_goc"] for muc in ds_can_bien_lo],
+                imgsz=640,
+                conf=conf_bien_predict,
+                iou=0.5,
+                half=dung_fp16,
+                batch=len(ds_can_bien_lo),
+                device=thiet_bi,
+                verbose=False,
+            )
+            t_bien_ms = (time.perf_counter() - t1) * 1000.0
+
+            ds_crop_bien_lo: list[np.ndarray] = []
+            ds_lien_ket_lo: list[tuple[dict, list[dict], int, np.ndarray, float, list[int], tuple[float, float], bool, bool]] = []
+
+            for (m, ds_xe_frame, ds_xe_can_quet), kq_toan_khung in zip(ds_can_bien_lo, ds_kq_bien):
+                khung_goc_bgr = m["khung_goc"]
+                h_goc, w_goc, ty_le_hien = m["h_goc"], m["w_goc"], m["ty_le_hien"]
+                he_so_res = min(1.0, h_goc / 1080.0)
+                le_ria = max(1, int(6 * he_so_res))
+                rong_bien_min = max(9, int(34 * he_so_res))
+                cao_bien_min = max(4, int(14 * he_so_res))
+                nguong_dc_min = conf_bien_predict if (h_goc <= 480) else max(float(nguong_conf_bien), 0.30)
+
+                if kq_toan_khung.boxes is not None and len(kq_toan_khung.boxes) > 0:
+                    boxes_tk = kq_toan_khung.boxes.xyxy.cpu().numpy()
+                    confs_tk = kq_toan_khung.boxes.conf.cpu().numpy()
+                else:
+                    boxes_tk = np.empty((0, 4), dtype=np.float32)
+                    confs_tk = np.empty((0,), dtype=np.float32)
+
+                for xe in ds_xe_can_quet:
+                    hs_xe = self.ho_so_xe[xe["id"]]
+                    hs_xe["so_lan_quet_bien"] += 1
+                    if len(boxes_tk) == 0:
+                        continue
+                    xg1, yg1, xg2, yg2 = xe["box_goc"]
+                    dt_xe_nay = max(1, (xg2 - xg1) * (yg2 - yg1))
+                    cac_hop = [
+                        (bb, dc)
+                        for bb, dc in zip(boxes_tk, confs_tk)
+                        if xg1 <= ((bb[0] + bb[2]) * 0.5) <= xg2 and yg1 <= ((bb[1] + bb[3]) * 0.5) <= yg2
+                    ]
+                    if not cac_hop:
+                        continue
+                    rong_xe_goc = max(1.0, float(xg2 - xg1))
+                    ung_vien = sorted(
+                        cac_hop,
+                        key=lambda cap_b: float(cap_b[1]) * (1.0 - 0.30 * abs((((cap_b[0][0] + cap_b[0][2]) * 0.5 - xg1) / rong_xe_goc) - 0.5)),
+                        reverse=True,
+                    )
+                    so_hop_xe_nay = 0
+                    for bb, dc in ung_vien:
+                        dc_f = float(dc)
+                        hs_xe["det_bien_max"] = max(hs_xe["det_bien_max"], dc_f)
+                        gx1, gy1, gx2, gy2 = [int(v) for v in bb]
+                        det_thap = dc_f < nguong_dc_min
+                        if dc_f < conf_bien_predict:
+                            if not hs_xe["bien_chot"] and hs_xe["crop_bien_loi"] is None:
+                                cb_thu = khung_goc_bgr[max(0, gy1) : min(h_goc, gy2), max(0, gx1) : min(w_goc, gx2)].copy()
+                                if cb_thu.size > 0:
+                                    hs_xe["crop_bien_loi"] = cb_thu
+                            hs_xe["ly_do_loc_bien"]["Độ tin cậy Det biển thấp"] = hs_xe["ly_do_loc_bien"].get("Độ tin cậy Det biển thấp", 0) + 1
+                            continue
+                        cham_ria = (gx1 <= le_ria or gy1 <= le_ria or gx2 >= w_goc - le_ria or gy2 >= h_goc - le_ria)
+                        if (gx2 - gx1) < rong_bien_min or (gy2 - gy1) < cao_bien_min:
+                            hs_xe["ly_do_loc_bien"]["Kích thước biển quá nhỏ (xe ở xa)"] = hs_xe["ly_do_loc_bien"].get("Kích thước biển quá nhỏ (xe ở xa)", 0) + 1
+                            continue
+                        tam_bx_goc = (gx1 + gx2) * 0.5
+                        tam_by_goc = (gy1 + gy2) * 0.5
+                        if xe["loai_xe"] != "Xe máy":
+                            le_ngang = (xg2 - xg1) * 0.08
+                            if tam_bx_goc < xg1 + le_ngang or tam_bx_goc > xg2 - le_ngang:
+                                hs_xe["ly_do_loc_bien"]["Vị trí biển lệch rìa ngang thân xe"] = hs_xe["ly_do_loc_bien"].get("Vị trí biển lệch rìa ngang thân xe", 0) + 1
+                                continue
+                        bi_che = False
+                        for xe_khac in ds_xe_frame:
+                            if xe_khac["id"] == xe["id"]:
+                                continue
+                            kx1, ky1, kx2, ky2 = xe_khac["box_goc"]
+                            if max(1, (kx2 - kx1) * (ky2 - ky1)) < dt_xe_nay * 0.85 and kx1 <= tam_bx_goc <= kx2 and ky1 <= tam_by_goc <= ky2:
+                                bi_che = True
+                                break
+                        if bi_che:
+                            hs_xe["ly_do_loc_bien"]["Bị xe khác che khuất trước biển"] = hs_xe["ly_do_loc_bien"].get("Bị xe khác che khuất trước biển", 0) + 1
+                            continue
+                        px = max(1, int((gx2 - gx1) * TY_LE_PADDING_CROP))
+                        py = max(1, int((gy2 - gy1) * TY_LE_PADDING_CROP))
+                        crop_bien = khung_goc_bgr[max(0, gy1 - py) : min(h_goc, gy2 + py), max(0, gx1 - px) : min(w_goc, gx2 + px)].copy()
+                        if crop_bien.size == 0:
+                            continue
+                        if crop_bien.shape[1] < 64:
+                            he_phong_b = 64.0 / float(max(1, crop_bien.shape[1]))
+                            crop_bien = cv2.resize(crop_bien, (64, max(16, int(crop_bien.shape[0] * he_phong_b))), interpolation=cv2.INTER_CUBIC)
+                        bbox_hien = [int(gx1 * ty_le_hien), int(gy1 * ty_le_hien), int(gx2 * ty_le_hien), int(gy2 * ty_le_hien)]
+                        tam_norm_b = (float(tam_bx_goc) / max(1.0, float(w_goc)), float(tam_by_goc) / max(1.0, float(h_goc)))
+                        ds_crop_bien_lo.append(crop_bien)
+                        ds_lien_ket_lo.append((m, ds_xe_frame, xe["id"], crop_bien, dc_f, bbox_hien, tam_norm_b, cham_ria, det_thap))
+                        so_hop_xe_nay += 1
+                        if so_hop_xe_nay >= 2:
+                            break
+
+            # E. Batch OCR + hậu xử lý tuần tự theo đúng thứ tự frame
+            if ds_crop_bien_lo:
+                t2 = time.perf_counter()
+                kq_ocr_lo = doc_lo_ky_tu_svtr26(ds_crop_bien_lo, bo_svtr_onnx[0], bo_svtr_onnx[1])
+                t_ocr_ms = (time.perf_counter() - t2) * 1000.0
+                det_moi_bien_ms = t_bien_ms / max(1, len(ds_crop_bien_lo))
+                ocr_moi_bien_ms = t_ocr_ms / max(1, len(ds_crop_bien_lo))
+                da_bau_chon_theo_buoc: dict[int, set[int]] = {}
+
+                for (m, ds_xe_frame, ma_id, crop_bien, det_conf_b, bbox_hien, tam_norm_b, cham_ria, det_thap), (raw_text, ocr_conf) in zip(ds_lien_ket_lo, kq_ocr_lo):
+                    buoc_nay = m["buoc"]
+                    h_goc, ty_le_hien = m["h_goc"], m["ty_le_hien"]
+                    la_res_f = h_goc <= 480
+                    nguong_ocr_min = 0.62 if la_res_f else 0.72
+                    nguong_diem_chot = 1.05 if la_res_f else 1.20
+                    don_sac_khung = la_anh_don_sac(m["khung_track"])
+
+                    bbox_goc_b = (
+                        int(bbox_hien[0] / ty_le_hien),
+                        int(bbox_hien[1] / ty_le_hien),
+                        int(bbox_hien[2] / ty_le_hien),
+                        int(bbox_hien[3] / ty_le_hien),
+                    )
+                    mau_bien = nhan_dien_mau_bien_so(
+                        crop_bien,
+                        anh_don_sac=don_sac_khung,
+                        anh_toan_canh=m["khung_goc"],
+                        hop_bien=bbox_goc_b,
+                    )
+                    text_chuan = chuan_hoa_bien_so_vn(raw_text, mau_bien) if bat_chuan_hoa else raw_text
+                    trang_thai = danh_gia_trang_thai_bien_so(text_chuan, ocr_conf, nguong_hop_le=0.55 if la_res_f else 0.60, mau_bien=mau_bien)
+                    anh_luu_hud = crop_bien
+
+                    if trang_thai != "VALID" or ocr_conf < 0.82:
+                        crop_khu_loa, da_khu_loa = cai_thien_anh_crop_ocr(crop_bien)
+                        if da_khu_loa:
+                            raw_kl, conf_kl = doc_ky_tu_bang_svtr26(crop_khu_loa, bo_svtr_onnx[0], bo_svtr_onnx[1])
+                            text_kl = chuan_hoa_bien_so_vn(raw_kl, mau_bien) if bat_chuan_hoa else raw_kl
+                            tt_kl = danh_gia_trang_thai_bien_so(text_kl, conf_kl, nguong_hop_le=0.55 if la_res_f else 0.60, mau_bien=mau_bien)
+                            if tt_kl == "VALID" and (trang_thai != "VALID" or conf_kl > ocr_conf):
+                                raw_text, text_chuan, ocr_conf, trang_thai = raw_kl, text_kl, conf_kl, tt_kl
+                                anh_luu_hud = crop_khu_loa
+
+                    hs = self.ho_so_xe[ma_id]
+                    if cham_ria and (trang_thai != "VALID" or float(ocr_conf) < 0.85):
+                        hs["ly_do_loc_bien"]["Biển chạm sát mép khung hình"] = hs["ly_do_loc_bien"].get("Biển chạm sát mép khung hình", 0) + 1
+                        continue
+                    if det_thap and (trang_thai != "VALID" or float(ocr_conf) < 0.85):
+                        hs["ly_do_loc_bien"]["Độ tin cậy Det biển thấp"] = hs["ly_do_loc_bien"].get("Độ tin cậy Det biển thấp", 0) + 1
+                        continue
+
+                    if not hs["bien_chot"]:
+                        diem_ut = _diem_uu_tien_ung_vien_loi(raw_text, trang_thai, float(ocr_conf))
+                        if diem_ut >= hs["diem_tho_max"]:
+                            hs["diem_tho_max"] = diem_ut
+                            hs["ocr_tho_tot_nhat"] = (text_chuan or raw_text, float(ocr_conf), trang_thai)
+                            hs["crop_bien_loi"] = anh_luu_hud
+                            hs["_khung_loi_np"] = m["khung_track"]
+                            hs["anh_canh_loi_bytes"] = b""
+                            hs["hop_bien_anh_loi"] = bbox_hien
+                            xe_hien_id = next((x for x in ds_xe_frame if x["id"] == ma_id), None)
+                            if xe_hien_id is not None:
+                                hs["hop_xe_anh_loi"] = xe_hien_id["box_hien"]
+
+                    da_bau_chon_buoc = da_bau_chon_theo_buoc.setdefault(buoc_nay, set())
+                    if ocr_conf < nguong_ocr_min or trang_thai != "VALID" or ma_id in da_bau_chon_buoc:
+                        continue
+
+                    diem_quang_hoc, con_choi = _cham_diem_quang_hoc_crop(crop_bien, ocr_conf)
+                    phieu = {
+                        "text": text_chuan,
+                        "conf": float(ocr_conf),
+                        "tam": tam_norm_b,
+                        "buoc": buoc_nay,
+                        "diem_qh": diem_quang_hoc,
+                        "con_choi": con_choi,
+                        "anh": anh_luu_hud,
+                        "lay_bytes": lambda meta=m: _lay_bytes_cho_meta(meta),
+                        "du_lieu_db": {
+                            "plate_raw": raw_text,
+                            "plate_normalized": text_chuan,
+                            "plate_color": dinh_dang_nhan_mau_bien(hieu_chinh_mau_theo_dinh_dang(mau_bien, text_chuan)),
+                            "format_status": trang_thai,
+                            "det_confidence": round(det_conf_b, 4),
+                            "ocr_confidence": round(float(ocr_conf), 4),
+                            "det_latency_ms": round((t_xe_ms / so_khung) + det_moi_bien_ms, 2),
+                            "ocr_latency_ms": round(ocr_moi_bien_ms, 2),
+                            "total_latency_ms": round((t_xe_ms / so_khung) + det_moi_bien_ms + ocr_moi_bien_ms, 2),
+                            "model_version": model_version,
+                            "plate_bbox": bbox_hien,
+                        },
+                    }
+
+                    sach_moi = _chuoi_chu_so_sach(text_chuan)
+                    chuoi_manh = _chuoi_manh_cua_vet(hs)
+                    cho = hs.get("cho_tach")
+                    if cho is not None:
+                        if chuoi_manh and _tuong_dong_bien_so(sach_moi, chuoi_manh):
+                            del hs["cho_tach"]
+                            self.so_lan_huy_cho_tach += 1
+                            cho = None
+                        elif buoc_nay - cho["buoc"] > SO_BUOC_CHO_TACH_HO_SO:
+                            del hs["cho_tach"]
+                            cho = None
+                    la_chuoi_la = (
+                        bool(chuoi_manh)
+                        and float(ocr_conf) >= GOP_VET_CONF_TACH
+                        and _so_ky_tu_lech(sach_moi, chuoi_manh) >= GOP_VET_LECH_KHAC_XE
+                    )
+                    if la_chuoi_la:
+                        if cho is not None and _tuong_dong_bien_so(sach_moi, cho["sach"]):
+                            del hs["cho_tach"]
+                            hs_moi = self._tach_ho_so(hs)
+                            for p in (*cho["phieu"], phieu):
+                                self._bo_phieu(hs_moi, p, nguong_diem_chot)
+                            da_bau_chon_buoc.add(ma_id)
+                        else:
+                            bytes_luc_doc = _lay_bytes_cho_meta(m)
+                            phieu["lay_bytes"] = lambda b=bytes_luc_doc: b
+                            hs["cho_tach"] = {"sach": sach_moi, "buoc": buoc_nay, "phieu": [phieu]}
+                        continue
+
+                    da_bau_chon_buoc.add(ma_id)
+                    self._bo_phieu(hs, phieu, nguong_diem_chot)
+
+        tong_ms = t_xe_ms + t_bien_ms + t_ocr_ms
+        so_xe_co_bien = len({v["bien_chot"] for v in self.ho_so_xe.values() if v["bien_chot"]})
+        return {
+            "so_buoc": so_khung,
+            "xe_ms": round(t_xe_ms, 1),
+            "bien_ocr_ms": round(t_bien_ms + t_ocr_ms, 1),
+            "tong_ms": round(tong_ms, 1),
+            "tong_xe_da_chot_bien": so_xe_co_bien,
         }
 
     def _dong_goi_muc_chot(self, hs: dict, buoc_frame: int = 1, fps: float = 30.0) -> dict | None:
@@ -860,6 +1300,13 @@ class BoTheoDoiVideoHUD:
             first_sec = round((hs["buoc_dau"] * bf) / fps_an_toan, 2)
             last_sec = round((hs["buoc_thay_cuoi"] * bf) / fps_an_toan, 2)
             thoi_gian_hien = _dinh_dang_khoang_giay(hs["buoc_dau"], hs["buoc_thay_cuoi"], bf, fps_an_toan)
+        anh_cuoi_bytes = hs.get("anh_lan_cuoi_bytes") or b""
+        if not anh_cuoi_bytes and hs.get("_khung_cuoi_np") is not None:
+            ok_c, buf_c = cv2.imencode(".jpg", hs["_khung_cuoi_np"], [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+            if ok_c:
+                anh_cuoi_bytes = buf_c.tobytes()
+                hs["anh_lan_cuoi_bytes"] = anh_cuoi_bytes
+            hs["_khung_cuoi_np"] = None
         return {
             "ma_id": hs["id_track"],
             "nhan_id": hs["nhan"],
@@ -871,8 +1318,8 @@ class BoTheoDoiVideoHUD:
             "diem_quang_hoc": diem_qh,
             "du_lieu_db": du_lieu_db,
             "anh_goc_bytes": bytes_khung_sach,
-            "anh_dau_bytes": hs.get("anh_lan_dau_bytes") or bytes_khung_sach,
-            "anh_cuoi_bytes": hs.get("anh_lan_cuoi_bytes") or bytes_khung_sach,
+            "anh_dau_bytes": hs.get("anh_dau_theo_bien", {}).get(bien) or hs.get("anh_lan_dau_bytes") or bytes_khung_sach,
+            "anh_cuoi_bytes": anh_cuoi_bytes or bytes_khung_sach,
             "first_seen_sec": first_sec,
             "last_seen_sec": last_sec,
             "thoi_gian_hien": thoi_gian_hien,
@@ -881,10 +1328,22 @@ class BoTheoDoiVideoHUD:
             "anh_crop": crop_luu,
         }
 
+    @staticmethod
+    def _chot_vot_cuoi_track(hs: dict) -> None:
+        """Chốt vớt cuối track khi xe rời khung nếu có ứng viên VALID đạt OCR >= 92% và điểm >= 0.85."""
+        if hs["bien_chot"] or not hs["diem_bau_chon"]:
+            return
+        bien_uv, diem_uv = max(hs["diem_bau_chon"].items(), key=lambda cap: cap[1])
+        anh_uv = hs["anh_theo_bien"].get(bien_uv)
+        if anh_uv is not None and diem_uv >= 0.85 and float(anh_uv[1]) >= 0.92:
+            hs["bien_chot"] = bien_uv
+            hs["ocr_tot_nhat"] = float(anh_uv[1])
+
     def lay_danh_sach_chot_duy_nhat(self, buoc_frame: int = 1, fps: float = 30.0) -> list[dict]:
         """Trả về danh sách các xe đã chốt biển số (mỗi biển số duy nhất 1 dòng tốt nhất) kèm ảnh đầu/cuối & mốc thời gian."""
         theo_bien: dict[str, dict] = {}
         for hs in self.ho_so_xe.values():
+            self._chot_vot_cuoi_track(hs)
             muc = self._dong_goi_muc_chot(hs, buoc_frame=buoc_frame, fps=fps)
             if muc is None:
                 continue
@@ -908,6 +1367,7 @@ class BoTheoDoiVideoHUD:
             buoc_vang = self.buoc_hien_tai - hs["buoc_thay_cuoi"]
             if not cho_phep_tat_ca and buoc_vang < nguong_buoc_vang:
                 continue
+            self._chot_vot_cuoi_track(hs)
             if hs["bien_chot"] and not hs.get("da_luu_stream"):
                 muc = self._dong_goi_muc_chot(hs, buoc_frame=buoc_frame, fps=fps)
                 if muc is not None:
@@ -958,6 +1418,12 @@ class BoTheoDoiVideoHUD:
                 continue
 
             anh_canh_bytes = hs["anh_canh_loi_bytes"]
+            if not anh_canh_bytes and hs.get("_khung_loi_np") is not None:
+                ok_err, buf_err = cv2.imencode(".jpg", hs["_khung_loi_np"], [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+                if ok_err:
+                    anh_canh_bytes = buf_err.tobytes()
+                    hs["anh_canh_loi_bytes"] = anh_canh_bytes
+                hs["_khung_loi_np"] = None
             hop_xe = hs["hop_xe_anh_loi"]
             hop_bien = hs["hop_bien_anh_loi"]
             anh_crop = hs["crop_bien_loi"]
@@ -1322,6 +1788,7 @@ class BoQuetVideoBatchTrucTiep:
             "tap_sach": {sach_moi},
             "diem_bau_chon": {},
             "anh_theo_bien": {},
+            "anh_dau_theo_bien": {},
             "bien_chot": "",
             "ocr_tot_nhat": 0.0,
             "anh_lan_dau_bytes": b"",
@@ -1570,6 +2037,8 @@ class BoQuetVideoBatchTrucTiep:
 
                 diem_quang_hoc, con_choi = _cham_diem_quang_hoc_crop(crop_bien, ocr_conf)
                 cu = hs["anh_theo_bien"].get(text_chuan)
+                if cu is None and bytes_khung:
+                    hs.setdefault("anh_dau_theo_bien", {}).setdefault(text_chuan, bytes_khung)
                 if cu is None or diem_quang_hoc >= cu[0]:
                     gx1, gy1, gx2, gy2 = hop_goc
                     bbox_luu = [int(gx1 * tl_luu), int(gy1 * tl_luu), int(gx2 * tl_luu), int(gy2 * tl_luu)]
@@ -1598,7 +2067,7 @@ class BoQuetVideoBatchTrucTiep:
                 _cap_nhat_bau_chon_va_chot(hs, text_chuan, float(ocr_conf), tam_norm, buoc_nay, nguong_diem_chot)
 
         tong_ms = t_bien_ms + t_ocr_ms
-        so_chot = sum(1 for v in self.ho_so_vet.values() if v["bien_chot"])
+        so_chot = len({v["bien_chot"] for v in self.ho_so_vet.values() if v["bien_chot"]})
         return {
             "so_buoc": so_khung,
             "bien_ms": round(t_bien_ms, 1),
@@ -1632,7 +2101,7 @@ class BoQuetVideoBatchTrucTiep:
                 "diem_quang_hoc": diem_qh,
                 "du_lieu_db": du_lieu_db,
                 "anh_goc_bytes": bytes_khung_sach,
-                "anh_dau_bytes": hs.get("anh_lan_dau_bytes") or bytes_khung_sach,
+                "anh_dau_bytes": hs.get("anh_dau_theo_bien", {}).get(bien) or hs.get("anh_lan_dau_bytes") or bytes_khung_sach,
                 "anh_cuoi_bytes": hs.get("anh_lan_cuoi_bytes") or bytes_khung_sach,
                 "first_seen_sec": first_sec,
                 "last_seen_sec": last_sec,

@@ -10,10 +10,12 @@ import numpy as np
 from ultralytics import YOLO
 
 from nguon.cau_hinh import (
+    LOP_PHUONG_TIEN_COCO,
     PHIEN_BAN_MO_HINH,
     TY_LE_PADDING_CROP,
 )
 from nguon.mo_hinh_ai import doc_ky_tu_bang_svtr26, doc_lo_ky_tu_svtr26
+from nguon.nhan_dien_phuong_tien import _trich_ket_qua_yolo
 from nguon.tien_xu_ly import (
     cai_thien_anh_crop_ocr,
     chuan_hoa_bien_so_vn,
@@ -78,6 +80,23 @@ def _khoa_uu_tien_bien_chinh(muc: dict, rong_anh: int, cao_anh: int) -> tuple[fl
     return (bac_hop_le, diem_roi)
 
 
+def _chon_loai_phuong_tien_cho_anh(cac_xe: list[dict], cac_ket_qua: list[dict]) -> str:
+    """Chọn loại phương tiện chính trong ảnh, ưu tiên xe chứa tâm biển số chính."""
+    if not cac_xe:
+        return "—"
+    if cac_ket_qua:
+        x1_b, y1_b, x2_b, y2_b = cac_ket_qua[0]["du_lieu_db"]["plate_bbox"]
+        cx = (x1_b + x2_b) * 0.5
+        cy = (y1_b + y2_b) * 0.5
+        xe_chua_bien = [
+            xe for xe in cac_xe
+            if xe["bbox"][0] <= cx <= xe["bbox"][2] and xe["bbox"][1] <= cy <= xe["bbox"][3]
+        ]
+        if xe_chua_bien:
+            return min(xe_chua_bien, key=lambda xe: xe["dien_tich"])["loai_xe"]
+    return cac_xe[0]["loai_xe"]
+
+
 def xu_ly_danh_sach_anh_nhanh(
     ds_duong_dan: list[Path],
     mo_hinh_yolo: YOLO,
@@ -89,6 +108,10 @@ def xu_ly_danh_sach_anh_nhanh(
     kich_thuoc_lo: int = 8,
     so_luong_doc: int = 4,
     model_version: str = PHIEN_BAN_MO_HINH,
+    mo_hinh_phuong_tien: YOLO | None = None,
+    nguong_conf_xe: float = 0.35,
+    ds_ma_lop_xe: list[int] | None = None,
+    bang_lop_xe: dict[int, str] | None = None,
 ) -> Iterator[list[tuple[Path, dict]]]:
     """Xử lý hàng loạt ảnh tốc độ cao theo Phương án A:
     - 4 luồng đọc file & giải mã JPEG gối đầu (prefetch lô kế tiếp trong lúc GPU bận).
@@ -115,7 +138,19 @@ def xu_ly_danh_sach_anh_nhanh(
                 ds_future = [(p, pool.submit(doc_anh_unicode, p)) for p in cac_lo_duong_dan[idx_lo + 1]]
 
             ket_qua_lo: list[tuple[Path, dict]] = [
-                (p_loi, {"cac_ket_qua": [], "yolo_ms": 0.0, "ocr_ms": 0.0, "tong_ms": 0.0, "loi_anh": True})
+                (
+                    p_loi,
+                    {
+                        "cac_ket_qua": [],
+                        "cac_xe": [],
+                        "loai_xe_chinh": "—",
+                        "xe_ms": 0.0,
+                        "yolo_ms": 0.0,
+                        "ocr_ms": 0.0,
+                        "tong_ms": 0.0,
+                        "loi_anh": True,
+                    },
+                )
                 for p_loi in lo_loi
             ]
 
@@ -136,8 +171,32 @@ def xu_ly_danh_sach_anh_nhanh(
                 else:
                     ds_toan_canh.append((idx_anh, anh_bgr))
 
-            # 2. Batch YOLO Detect trên GPU (FP16 Tensor Cores) chỉ cho các ảnh toàn cảnh
+            # 1b. Batch YOLO nhận diện 4 loại phương tiện trên GPU (không dùng ByteTrack)
             dung_fp16 = thiet_bi != "cpu"
+            ds_cac_xe: list[list[dict]] = [[] for _ in range(len(lo_hien_tai))]
+            xe_moi_anh_ms = 0.0
+            if mo_hinh_phuong_tien is not None and ds_toan_canh:
+                bang_lop_dung = bang_lop_xe or LOP_PHUONG_TIEN_COCO
+                lop_loc_xe = list(bang_lop_dung.keys()) if ds_ma_lop_xe is None else ds_ma_lop_xe
+                t_xe = time.perf_counter()
+                ds_kq_xe = mo_hinh_phuong_tien.predict(
+                    source=[cap[1] for cap in ds_toan_canh],
+                    imgsz=imgsz,
+                    conf=nguong_conf_xe,
+                    iou=0.5,
+                    agnostic_nms=True,
+                    classes=lop_loc_xe,
+                    half=dung_fp16,
+                    batch=len(ds_toan_canh),
+                    device=thiet_bi,
+                    verbose=False,
+                )
+                xe_moi_anh_ms = ((time.perf_counter() - t_xe) * 1000.0) / len(lo_hien_tai)
+                for (idx_anh, anh_bgr), kq_xe in zip(ds_toan_canh, ds_kq_xe):
+                    h_xe, w_xe = anh_bgr.shape[:2]
+                    ds_cac_xe[idx_anh] = _trich_ket_qua_yolo(kq_xe, w_xe, h_xe, bang_lop=bang_lop_dung)
+
+            # 2. Batch YOLO Detect trên GPU (FP16 Tensor Cores) chỉ cho các ảnh toàn cảnh
             yolo_moi_anh_ms = 0.0
             ds_can_quet_lai: list[tuple[int, np.ndarray]] = []
             if ds_toan_canh:
@@ -286,14 +345,18 @@ def xu_ly_danh_sach_anh_nhanh(
                 cac_ket_qua = ds_cac_ket_qua[idx_anh]
                 cac_ket_qua.sort(key=lambda x: _khoa_uu_tien_bien_chinh(x, w_lo, h_lo), reverse=True)
                 t_ocr_ms = ocr_moi_crop_ms * len(cac_ket_qua)
+                cac_xe_anh = ds_cac_xe[idx_anh]
                 ket_qua_lo.append((
                     duong_dan,
                     {
                         "cac_ket_qua": cac_ket_qua,
+                        "cac_xe": cac_xe_anh,
+                        "loai_xe_chinh": _chon_loai_phuong_tien_cho_anh(cac_xe_anh, cac_ket_qua),
                         "anh_cat_san": _la_anh_cat_san_bien_so(h_lo, w_lo),
+                        "xe_ms": round(xe_moi_anh_ms, 1),
                         "yolo_ms": round(yolo_moi_anh_ms, 1),
                         "ocr_ms": round(t_ocr_ms, 1),
-                        "tong_ms": round(yolo_moi_anh_ms + t_ocr_ms, 1),
+                        "tong_ms": round(xe_moi_anh_ms + yolo_moi_anh_ms + t_ocr_ms, 1),
                     },
                 ))
 

@@ -23,7 +23,7 @@ from luu_csdl import (
     tim_kiem_bien_so_trong_video,
 )
 from nguon.tien_xu_ly import doc_anh_tu_bytes
-from nguon.xu_ly_video_hud import BoTheoDoiVideoHUD
+from nguon.xu_ly_video_hud import BoTheoDoiVideoHUD, doc_lo_video_da_luong
 
 
 DUOI_VIDEO_HOP_LE = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
@@ -142,17 +142,10 @@ def quet_va_luu_mot_video_hud(
     try:
         if bao_tien_do is not None:
             bao_tien_do(0, so_frame, 0)
-        while cap.isOpened():
-            if not cap.grab():
-                break
-            chi_so += 1
-            if chi_so % buoc_frame != 0:
-                continue
-            ok, frame = cap.retrieve()
-            if not ok or frame is None:
-                break
-            kq_v = bo_hud.xu_ly_khung_video(
-                frame,
+        for chi_so_lo, lo_khung in doc_lo_video_da_luong(cap, buoc_frame=buoc_frame, co_lo=16):
+            chi_so = chi_so_lo
+            kq_v = bo_hud.xu_ly_lo_khung_hud(
+                lo_khung,
                 mo_hinh_xe=mo_hinh_xe,
                 mo_hinh_bien=mo_hinh_bien,
                 bo_svtr_onnx=bo_svtr_onnx,
@@ -162,12 +155,12 @@ def quet_va_luu_mot_video_hud(
                 nguong_conf_bien=nguong_conf_bien,
                 bat_chuan_hoa=bat_chuan_hoa,
                 model_version=phien_ban_mo_hinh,
-                ve_hud=False,
                 giay_moi_buoc=buoc_frame / max(1.0, float(fps or 30.0)),
-                chi_so_frame=chi_so,
+                chi_so_frame_cuoi=chi_so_lo,
+                buoc_frame=buoc_frame,
                 bo_theo_doi=bo_theo_doi,
             )
-            if bao_tien_do is not None and (bo_hud.buoc_hien_tai == 1 or bo_hud.buoc_hien_tai % 20 == 0):
+            if bao_tien_do is not None:
                 bao_tien_do(chi_so, so_frame, kq_v["tong_xe_da_chot_bien"])
     finally:
         cap.release()
